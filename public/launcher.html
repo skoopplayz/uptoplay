@@ -3,85 +3,117 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <meta name="theme-color" content="#000000">
-  <title>UptoPlay Cloud</title>
+  <meta name="theme-color" content="#ffffff">
+  <title>Polestar Play</title>
   <link rel="icon" href="data:,">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Roboto:wght@400;500;700&display=swap">
   <link rel="stylesheet" href="launcher.css">
   <script src="launcher.js" defer></script>
 </head>
 <body>
-  <header id="top">
-    <div class="brand">
-      <span class="brand-dot" aria-hidden="true"></span>
-      <h1>UptoPlay <span>Cloud</span></h1>
-    </div>
-    <div class="search">
-      <input id="q" type="search" autocomplete="off" spellcheck="false" placeholder="Search apps, packages and demos" aria-label="Search apps">
+  <svg width="0" height="0" style="position:absolute" aria-hidden="true" focusable="false">
+    <defs>
+      <symbol id="i-search" viewBox="0 0 24 24"><path d="M15.5 14h-.79l-.28-.27A6.47 6.47 0 0 0 16 9.5 6.5 6.5 0 1 0 9.5 16c1.61 0 3.09-.59 4.23-1.57l.27.28v.79l5 4.99L20.49 19l-4.99-5zm-6 0C7.01 14 5 11.99 5 9.5S7.01 5 9.5 5 14 7.01 14 9.5 11.99 14 9.5 14z"/></symbol>
+      <symbol id="i-close" viewBox="0 0 24 24"><path d="M19 6.41 17.59 5 12 10.59 6.41 5 5 6.41 10.59 12 5 17.59 6.41 19 12 13.41 17.59 19 19 17.59 13.41 12z"/></symbol>
+      <symbol id="i-back" viewBox="0 0 24 24"><path d="M20 11H7.83l5.59-5.59L12 4l-8 8 8 8 1.41-1.41L7.83 13H20v-2z"/></symbol>
+      <symbol id="i-star" viewBox="0 0 24 24"><path d="M12 17.27 18.18 21l-1.64-7.03L22 9.24l-7.19-.61L12 2 9.19 8.63 2 9.24l5.46 4.73L5.82 21z"/></symbol>
+      <symbol id="i-exit" viewBox="0 0 24 24"><path d="M10.09 15.59 11.5 17l5-5-5-5-1.41 1.41L12.67 11H3v2h9.67l-2.58 2.59zM19 3H5c-1.11 0-2 .9-2 2v4h2V5h14v14H5v-4H3v4c0 1.1.89 2 2 2h14c1.1 0 2-.9 2-2V5c0-1.1-.9-2-2-2z"/></symbol>
+      <symbol id="i-clock" viewBox="0 0 24 24"><path d="M11.99 2C6.47 2 2 6.48 2 12s4.47 10 9.99 10C17.52 22 22 17.52 22 12S17.52 2 11.99 2zM12 20c-4.42 0-8-3.58-8-8s3.58-8 8-8 8 3.58 8 8-3.58 8-8 8zm.5-13H11v6l5.25 3.15.75-1.23-4.5-2.67z"/></symbol>
+      <symbol id="i-play" viewBox="0 0 24 24"><path d="M8 5v14l11-7z"/></symbol>
+      <symbol id="i-refresh" viewBox="0 0 24 24"><path d="M17.65 6.35A7.96 7.96 0 0 0 12 4c-4.42 0-7.99 3.58-7.99 8s3.57 8 7.99 8c3.73 0 6.84-2.55 7.73-6h-2.08A5.99 5.99 0 0 1 12 18c-3.31 0-6-2.69-6-6s2.69-6 6-6c1.66 0 3.14.69 4.22 1.78L13 11h7V4l-2.35 2.35z"/></symbol>
+    </defs>
+  </svg>
+
+  <header class="topbar">
+    <button id="homeBtn" class="brand" type="button" title="Polestar Play home">
+      <span class="brand-name">Polestar <b>Play</b></span>
+    </button>
+    <div class="searchbar">
+      <svg aria-hidden="true"><use href="#i-search"/></svg>
+      <input id="q" type="search" autocomplete="off" spellcheck="false" placeholder="Search apps and games on Google Play" aria-label="Search apps">
+      <button id="clearQ" class="clear-q" type="button" aria-label="Clear search" hidden><svg aria-hidden="true"><use href="#i-close"/></svg></button>
     </div>
   </header>
 
-  <main>
-    <div id="chips" class="chips" role="group" aria-label="App categories"></div>
-    <div id="meta" class="meta">Loading UptoPlay feeds...</div>
-    <div id="grid" class="grid" aria-live="polite"></div>
+  <main id="main">
+    <section id="home">
+      <div class="section">
+        <h2 class="section-title">Pinned</h2>
+        <div id="pinnedRow" class="hrow"></div>
+      </div>
+      <div class="section" id="installedSection" hidden>
+        <div class="section-head">
+          <h2 class="section-title">Installed</h2>
+          <span class="section-sub" id="installedCount"></span>
+        </div>
+        <div id="installedRow" class="hrow"></div>
+      </div>
+      <div class="section">
+        <div class="section-head">
+          <h2 class="section-title" id="browseTitle">Top apps and games</h2>
+          <button id="refreshBtn" class="text-btn" type="button"><svg aria-hidden="true"><use href="#i-refresh"/></svg>Refresh</button>
+        </div>
+        <div id="meta" class="meta">Loading apps...</div>
+        <div id="grid" class="grid"></div>
+      </div>
+    </section>
+
+    <section id="searchView" hidden>
+      <div class="section-head">
+        <h2 class="section-title" id="searchTitle">Search results</h2>
+      </div>
+      <div id="results" class="list"></div>
+    </section>
+
+    <section id="detailView" hidden>
+      <div id="detail"></div>
+    </section>
   </main>
 
   <div id="overlay" hidden>
     <div class="session-bar">
-      <div class="s-left">
-        <img id="sessionCover" alt="">
-        <div class="s-text">
-          <div id="sessionTitle" class="s-title"></div>
-          <div id="sessionSub" class="s-sub"></div>
-        </div>
+      <button id="backFromSession" class="icon-btn" type="button" aria-label="Back"><svg aria-hidden="true"><use href="#i-back"/></svg></button>
+      <img id="sessionCover" alt="">
+      <div class="s-text">
+        <div id="sessionTitle" class="s-title"></div>
+        <div id="sessionSub" class="s-sub"></div>
       </div>
       <div class="s-right">
-        <label class="quality-wrap" title="Stream quality">
-          <span>Quality</span>
-          <select id="qualitySel" aria-label="Stream quality" disabled>
-            <option value="6">Speed</option>
-            <option value="7" selected>Standard</option>
-            <option value="8">High</option>
-            <option value="9">Very-High</option>
-            <option value="10">Top</option>
-          </select>
-        </label>
-        <div id="timer" class="timer">20:00</div>
-        <button id="exitBtn" class="btn btn-ghost" type="button">Exit</button>
+        <div id="timer" class="timer" title="Session time"><svg aria-hidden="true"><use href="#i-clock"/></svg><span id="timerText">00:00</span></div>
+        <button id="exitBtn" class="btn btn-outlined" type="button"><svg aria-hidden="true"><use href="#i-exit"/></svg><span>Exit</span></button>
       </div>
     </div>
-
     <div class="stage">
       <div id="launchPanel" class="panel">
         <div id="launchSpinner" class="spinner"></div>
-        <h2 id="launchTitle">Starting the cloud runner...</h2>
+        <h2 id="launchTitle">Starting your cloud session...</h2>
         <p id="launchText"></p>
         <p id="launchSub" class="muted"></p>
         <div id="launchActions" class="actions" hidden>
           <button id="retryBtn" class="btn btn-primary" type="button">Try again</button>
-          <button id="backBtn" class="btn btn-ghost" type="button">Back to apps</button>
+          <button id="backBtn" class="btn btn-outlined" type="button">Back to app</button>
         </div>
       </div>
-
       <div id="streamWrap" class="stream-wrap" hidden>
         <video id="stream" autoplay playsinline muted disablepictureinpicture disableremoteplayback></video>
+        <img id="relayView" class="relay-view" hidden alt="App stream">
         <div id="connecting" class="connecting">
           <div class="spinner"></div>
           <p id="connectingText">Connecting to the runner...</p>
         </div>
         <div id="focusHint" class="focus-hint" hidden>Click the stream to control the app. Press Esc to release.</div>
       </div>
-
       <div id="endedPanel" class="panel" hidden>
         <h2 id="endedTitle">Session ended</h2>
         <p id="endedText"></p>
         <div class="actions">
-          <button id="endedBackBtn" class="btn btn-primary" type="button">Back to apps</button>
+          <button id="endedBackBtn" class="btn btn-primary" type="button">Back to app</button>
         </div>
       </div>
     </div>
-
-    <div id="toast" class="toast" hidden></div>
+    <div id="toast" class="toast" role="status" hidden></div>
   </div>
 </body>
 </html>
