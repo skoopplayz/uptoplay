@@ -1,21 +1,36 @@
 (function () {
   'use strict';
 
-  const API = '/uptoplay/v1';
+  const API = '/polestar/v1';
   const $ = (id) => document.getElementById(id);
+  const STORE_KEY = 'polestar:installed';
 
   const qInput = $('q');
-  const chipsEl = $('chips');
-  const metaEl = $('meta');
+  const clearQ = $('clearQ');
+  const homeBtn = $('homeBtn');
+  const topbar = document.querySelector('.topbar');
+  const homeView = $('home');
+  const searchView = $('searchView');
+  const detailView = $('detailView');
+  const pinnedRow = $('pinnedRow');
+  const installedSection = $('installedSection');
+  const installedRow = $('installedRow');
+  const installedCount = $('installedCount');
   const gridEl = $('grid');
+  const metaEl = $('meta');
+  const refreshBtn = $('refreshBtn');
+  const resultsEl = $('results');
+  const searchTitle = $('searchTitle');
+  const detailEl = $('detail');
+
   const overlay = $('overlay');
   const sessionCover = $('sessionCover');
-  const sessionTitleEl = $('sessionTitle');
-  const sessionSubEl = $('sessionSub');
+  const sessionTitle = $('sessionTitle');
+  const sessionSub = $('sessionSub');
   const timerEl = $('timer');
-  const qualitySel = $('qualitySel');
-  const toastEl = $('toast');
+  const timerText = $('timerText');
   const exitBtn = $('exitBtn');
+  const backFromSession = $('backFromSession');
   const launchPanel = $('launchPanel');
   const launchSpinner = $('launchSpinner');
   const launchTitle = $('launchTitle');
@@ -26,6 +41,7 @@
   const backBtn = $('backBtn');
   const streamWrap = $('streamWrap');
   const streamEl = $('stream');
+  const relayView = $('relayView');
   const connecting = $('connecting');
   const connectingText = $('connectingText');
   const focusHint = $('focusHint');
@@ -33,26 +49,26 @@
   const endedTitle = $('endedTitle');
   const endedText = $('endedText');
   const endedBackBtn = $('endedBackBtn');
+  const toastEl = $('toast');
 
-  const QUALITY_LABELS = { 6: 'Speed', 7: 'Standard', 8: 'High', 9: 'Very-High', 10: 'Top' };
+  const RELAY_AFTER_MS = 5000;
 
   let apps = [];
-  let categories = [];
-  let activeCat = 'all';
-  let query = '';
-  let feedsAt = 0;
-  let current = null;
+  let pinned = [];
+  let installed = loadInstalled();
+  let view = 'home';
+  let currentDetail = null;
+  let searchTimer = null;
+  let searchSeq = 0;
+  let toastTimer = null;
 
+  let current = null;
   let tickTimer = null;
   let pingTimer = null;
-  let hintTimer = null;
   let connectTimer = null;
+  let relayTimer = null;
   let disconnectTimer = null;
-  let toastTimer = null;
-  let moveRaf = 0;
-  let movePending = false;
-  let lastMove = null;
-
+  let hintTimer = null;
   let pc = null;
   let sigWs = null;
   let pendingCandidates = [];
@@ -60,14 +76,53 @@
   let _dc = null;
   let intentionalClose = false;
   let streamFocused = false;
-
-  let preferredQuality = 7;
-  try {
-    const saved = Number(localStorage.getItem('uptoplayQuality'));
-    if (QUALITY_LABELS[saved]) preferredQuality = saved;
-  } catch {}
+  let moveRaf = 0;
+  let movePending = false;
+  let lastMove = null;
 
   // ---------- Helpers ----------
+
+  function loadInstalled() {
+    try {
+      const data = JSON.parse(localStorage.getItem(STORE_KEY) || '[]');
+      return Array.isArray(data) ? data.filter((a) => a && a.id) : [];
+    } catch {
+      return [];
+    }
+  }
+
+  function saveInstalled() {
+    try {
+      localStorage.setItem(STORE_KEY, JSON.stringify(installed));
+    } catch {}
+  }
+
+  function isInstalled(id) {
+    return installed.some((a) => a.id === id);
+  }
+
+  function install(app) {
+    if (isInstalled(app.id)) return;
+    const { screenshots, description, ...keep } = app;
+    installed.push({
+      id: keep.id,
+      kind: keep.kind,
+      package: keep.package,
+      name: keep.name,
+      developer: keep.developer || '',
+      icon: keep.icon || '',
+      rating: keep.rating || 0,
+      categories: keep.categories || [],
+      installedAt: Date.now(),
+    });
+    saveInstalled();
+    showToast(app.name + ' installed.');
+  }
+
+  function uninstall(id) {
+    installed = installed.filter((a) => a.id !== id);
+    saveInstalled();
+  }
 
   function showToast(text) {
     if (!toastEl) return;
@@ -76,7 +131,7 @@
     clearTimeout(toastTimer);
     toastTimer = setTimeout(() => {
       toastEl.hidden = true;
-    }, 4500);
+    }, 3500);
   }
 
   function fmt(seconds) {
@@ -85,169 +140,379 @@
     return String(m).padStart(2, '0') + ':' + String(s % 60).padStart(2, '0');
   }
 
-  function timeAgo(ts) {
-    if (!ts) return '';
-    const mins = Math.max(0, Math.round((Date.now() - ts) / 60000));
-    if (mins < 1) return 'just now';
-    if (mins < 60) return mins + 'm ago';
-    const hours = Math.round(mins / 60);
-    if (hours < 48) return hours + 'h ago';
-    return Math.round(hours / 24) + 'd ago';
+  function h(tag, cls, text) {
+    const el = document.createElement(tag);
+    if (cls) el.className = cls;
+    if (text != null) el.textContent = text;
+    return el;
   }
 
-  function categoryText(app) {
-    const cats = (app.categories || []).filter((c) => c !== 'Featured').slice(0, 2);
-    const platform = app.kind === 'demo' ? 'Demo app' : 'Android';
-    return platform + (cats.length ? ' · ' + cats.join(' · ') : '');
-  }
-
-  // ---------- Feed + grid ----------
-
-  function matches(app) {
-    if (activeCat !== 'all') {
-      if (activeCat === 'demo') {
-        if (app.kind !== 'demo') return false;
-      } else if (!(app.categories || []).some((c) => c.toLowerCase() === activeCat)) {
-        return false;
-      }
-    }
-    const q = query.trim().toLowerCase();
-    if (!q) return true;
-    return (app.name + ' ' + (app.package || '') + ' ' + (app.categories || []).join(' ')).toLowerCase().includes(q);
-  }
-
-  function renderChips() {
-    chipsEl.textContent = '';
-    for (const cat of categories) {
-      const btn = document.createElement('button');
-      btn.type = 'button';
-      btn.className = 'chip' + (cat.id === activeCat ? ' active' : '');
-      btn.textContent = cat.name;
-      const count = document.createElement('span');
-      count.className = 'chip-count';
-      count.textContent = String(cat.count);
-      btn.appendChild(count);
-      btn.addEventListener('click', () => {
-        activeCat = cat.id;
-        renderChips();
-        render();
+  function iconEl(app, cls) {
+    if (app.icon) {
+      const img = document.createElement('img');
+      img.loading = 'lazy';
+      img.alt = '';
+      img.src = app.icon;
+      img.className = cls || '';
+      img.addEventListener('error', () => {
+        img.replaceWith(placeholderIcon(app, cls));
       });
-      chipsEl.appendChild(btn);
+      return img;
     }
+    return placeholderIcon(app, cls);
   }
 
-  function setMeta(text, withRefresh, warning) {
-    metaEl.textContent = '';
-    const span = document.createElement('span');
-    span.textContent = text + (warning ? ' · ' + warning : '');
-    metaEl.appendChild(span);
-    if (withRefresh) {
-      const refresh = document.createElement('button');
-      refresh.type = 'button';
-      refresh.className = 'btn btn-ghost';
-      refresh.textContent = 'Refresh feed';
-      refresh.addEventListener('click', () => loadFeeds(true));
-      metaEl.appendChild(refresh);
-    }
+  function placeholderIcon(app, cls) {
+    const ph = h('span', (cls ? cls + ' ' : '') + 'icon-ph', (app.name || '?').slice(0, 1).toUpperCase());
+    return ph;
   }
 
-  function renderMeta(warning) {
-    const shown = apps.filter(matches).length;
-    const cat = categories.find((c) => c.id === activeCat);
-    const where = cat && cat.id !== 'all' ? ' in ' + cat.name : '';
-    const when = feedsAt ? 'updated ' + timeAgo(feedsAt) : 'not loaded';
-    setMeta(`${shown} app${shown === 1 ? '' : 's'}${where} · UptoPlay feed ${when}`, true, warning);
+  function svgIcon(id, cls) {
+    const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+    if (cls) svg.setAttribute('class', cls);
+    const use = document.createElementNS('http://www.w3.org/2000/svg', 'use');
+    use.setAttribute('href', '#' + id);
+    svg.appendChild(use);
+    return svg;
   }
 
-  function render() {
-    const shown = apps.filter(matches);
-    gridEl.textContent = '';
-    const frag = document.createDocumentFragment();
+  function kindLabel(app) {
+    if (app.kind === 'web') return 'Desktop app';
+    if (app.kind === 'android') return 'Android emulator';
+    if (app.pinned) return 'Cloud app';
+    if (app.developer) return app.developer;
+    return (app.categories || []).filter((c) => !['Apps', 'Games', 'Featured', 'Pinned'].includes(c))[0] || 'App';
+  }
 
-    for (const app of shown) {
-      const card = document.createElement('button');
-      card.type = 'button';
-      card.className = 'card';
-      card.title = app.name;
-      card.setAttribute('aria-label', 'Launch ' + app.name);
+  function installLabel(app) {
+    return isInstalled(app.id) || app.pinned ? 'Open' : 'Install';
+  }
 
-      const tile = document.createElement('div');
-      tile.className = 'card-tile';
-
-      if (app.icon) {
-        const img = document.createElement('img');
-        img.loading = 'lazy';
-        img.alt = '';
-        img.src = app.icon;
-        img.addEventListener('error', () => {
-          img.remove();
-          tile.classList.add('no-icon');
-          const ph = document.createElement('span');
-          ph.textContent = (app.name || '?').slice(0, 1).toUpperCase();
-          tile.appendChild(ph);
-        });
-        tile.appendChild(img);
+  function makeActionButton(app, small) {
+    const btn = h('button', 'btn ' + (installLabel(app) === 'Open' ? 'btn-outlined' : 'btn-primary'), installLabel(app));
+    btn.type = 'button';
+    btn.addEventListener('click', (event) => {
+      event.stopPropagation();
+      if (installLabel(app) === 'Open') {
+        launch(app);
       } else {
-        tile.classList.add('no-icon');
-        const ph = document.createElement('span');
-        ph.textContent = (app.name || '?').slice(0, 1).toUpperCase();
-        tile.appendChild(ph);
+        install(app);
+        btn.textContent = 'Open';
+        btn.className = 'btn btn-outlined';
+        renderInstalled();
+        if (view === 'search') renderSearchResults(lastResults, lastQuery);
+        if (view === 'detail' && currentDetail && currentDetail.id === app.id) renderDetail(currentDetail);
       }
-
-      const badge = document.createElement('span');
-      badge.className = 'badge' + (app.kind === 'demo' ? ' badge-demo' : '');
-      badge.textContent = app.kind === 'demo' ? 'Demo' : 'Android';
-      tile.appendChild(badge);
-
-      const name = document.createElement('div');
-      name.className = 'card-name';
-      name.textContent = app.name;
-
-      const tag = document.createElement('div');
-      tag.className = 'card-tag';
-      tag.textContent = categoryText(app);
-
-      card.append(tile, name, tag);
-      card.addEventListener('click', () => startLaunch(app));
-      frag.appendChild(card);
-    }
-
-    if (!shown.length) {
-      const empty = document.createElement('div');
-      empty.className = 'empty';
-      empty.textContent = apps.length
-        ? 'No app matches your search or category.'
-        : 'No apps loaded yet. Use "Refresh feed" to load UptoPlay.';
-      frag.appendChild(empty);
-    }
-
-    gridEl.appendChild(frag);
-    renderMeta();
+    });
+    return btn;
   }
 
-  async function loadFeeds(force) {
-    if (force) setMeta('Refreshing the UptoPlay feed...', false);
+  // ---------- Views ----------
+
+  function show(viewName, opts) {
+    view = viewName;
+    homeView.hidden = viewName !== 'home';
+    searchView.hidden = viewName !== 'search';
+    detailView.hidden = viewName !== 'detail';
+    if (viewName === 'home') renderInstalled();
+    window.scrollTo({ top: 0 });
+    void opts;
+  }
+
+  function renderPinned() {
+    pinnedRow.textContent = '';
+    for (const app of pinned) {
+      const btn = h('button', 'tile');
+      btn.type = 'button';
+      btn.setAttribute('aria-label', app.name);
+      btn.appendChild(iconEl(app));
+      btn.appendChild(h('div', 'tile-name', app.name));
+      btn.appendChild(h('div', 'tile-tag', app.kind === 'web' ? 'Desktop' : app.kind === 'android' ? 'Emulator' : 'Android'));
+      btn.addEventListener('click', () => openDetail(app.id, app));
+      pinnedRow.appendChild(btn);
+    }
+  }
+
+  function renderInstalled() {
+    installedSection.hidden = installed.length === 0;
+    installedCount.textContent = installed.length ? installed.length + ' app' + (installed.length === 1 ? '' : 's') : '';
+    installedRow.textContent = '';
+    for (const app of installed) {
+      const btn = h('button', 'tile');
+      btn.type = 'button';
+      btn.setAttribute('aria-label', app.name);
+      btn.appendChild(iconEl(app));
+      btn.appendChild(h('div', 'tile-name', app.name));
+      btn.appendChild(h('div', 'tile-tag', 'Tap to open'));
+      btn.addEventListener('click', () => openDetail(app.id, app));
+      installedRow.appendChild(btn);
+    }
+  }
+
+  function renderGrid() {
+    gridEl.textContent = '';
+    const feed = apps.filter((a) => !a.pinned);
+    if (!feed.length) {
+      gridEl.appendChild(h('div', 'empty', 'No apps to show right now. Use search to find apps on Google Play.'));
+      return;
+    }
+    for (const app of feed) {
+      const card = h('button', 'gcard');
+      card.type = 'button';
+      card.setAttribute('aria-label', app.name);
+      card.appendChild(iconEl(app));
+      card.appendChild(h('div', 'gcard-name', app.name));
+      const sub = h('div', 'gcard-sub');
+      if (app.rating) {
+        sub.appendChild(svgIcon('i-star', 'star'));
+        sub.appendChild(h('span', null, app.rating.toFixed(1) + ' · ' + kindLabel(app)));
+      } else {
+        sub.appendChild(h('span', null, kindLabel(app)));
+      }
+      card.appendChild(sub);
+      card.addEventListener('click', () => openDetail(app.id, app));
+      gridEl.appendChild(card);
+    }
+  }
+
+  async function loadFeed(force) {
+    if (force) metaEl.textContent = 'Refreshing apps...';
     try {
       const res = await fetch(API + '/feeds' + (force ? '?refresh=1' : ''), { cache: 'no-store' });
       const data = await res.json().catch(() => null);
-      if (!res.ok || !data || !Array.isArray(data.apps)) {
-        throw new Error((data && data.error) || 'HTTP ' + res.status);
-      }
+      if (!res.ok || !data || !Array.isArray(data.apps)) throw new Error((data && data.error) || 'HTTP ' + res.status);
       apps = data.apps;
-      categories = Array.isArray(data.categories) && data.categories.length
-        ? data.categories
-        : [{ id: 'all', name: 'All apps', count: apps.length }];
-      feedsAt = Number(data.updated_at) || 0;
-      if (!categories.some((c) => c.id === activeCat)) activeCat = 'all';
-      renderChips();
-      render();
-      if (data.warning) showToast('Feed warning: ' + data.warning);
+      pinned = apps.filter((a) => a.pinned);
+      renderPinned();
+      renderInstalled();
+      renderGrid();
+      metaEl.textContent = data.count + ' apps · ' + apps.filter((a) => !a.pinned).length + ' top apps and games' + (data.warning ? ' · ' + data.warning : '');
     } catch (error) {
-      setMeta('Could not load the feed: ' + ((error && error.message) || String(error)), true);
+      metaEl.textContent = 'Could not load apps: ' + ((error && error.message) || String(error));
     }
   }
 
-  // ---------- Peer / signaling ----------
+  // ---------- Search (Google Play) ----------
+
+  let lastResults = [];
+  let lastQuery = '';
+
+  function renderSearchResults(list, query) {
+    lastResults = list;
+    lastQuery = query;
+    resultsEl.textContent = '';
+    searchTitle.textContent = query ? 'Results for "' + query + '"' : 'Search results';
+    if (!list.length) {
+      resultsEl.appendChild(h('div', 'empty', 'No apps found on Google Play for "' + query + '".'));
+      return;
+    }
+    for (const app of list) {
+      const row = h('div', 'lrow');
+      const main = h('button', 'lrow-main');
+      main.type = 'button';
+      main.appendChild(iconEl(app));
+      const text = h('div');
+      text.style.minWidth = '0';
+      text.appendChild(h('div', 'lrow-name', app.name));
+      text.appendChild(h('div', 'lrow-sub', (app.developer || '') + (app.developer ? ' · ' : '') + 'Google Play'));
+      const meta = h('div', 'lrow-meta');
+      if (app.rating) {
+        meta.appendChild(svgIcon('i-star', 'star'));
+        meta.appendChild(h('span', null, app.rating.toFixed(1)));
+      }
+      if (isInstalled(app.id)) meta.appendChild(h('span', null, '· Installed'));
+      text.appendChild(meta);
+      main.appendChild(text);
+      main.addEventListener('click', () => openDetail(app.id, app));
+      row.appendChild(main);
+      row.appendChild(makeActionButton(app));
+      resultsEl.appendChild(row);
+    }
+  }
+
+  function onSearchInput() {
+    const q = qInput.value.trim();
+    clearQ.hidden = !q;
+    if (searchTimer) clearTimeout(searchTimer);
+    if (!q) {
+      show('home');
+      return;
+    }
+    searchTimer = setTimeout(() => runSearch(q), 420);
+  }
+
+  async function runSearch(q) {
+    const seq = ++searchSeq;
+    show('search');
+    searchTitle.textContent = 'Searching Google Play for "' + q + '"...';
+    resultsEl.textContent = '';
+    const spin = h('div', 'empty');
+    spin.textContent = 'Searching Google Play...';
+    resultsEl.appendChild(spin);
+    try {
+      const res = await fetch(API + '/search?q=' + encodeURIComponent(q));
+      const data = await res.json().catch(() => null);
+      if (seq !== searchSeq) return;
+      if (!res.ok || !data || !Array.isArray(data.apps)) throw new Error((data && data.error) || 'HTTP ' + res.status);
+      renderSearchResults(data.apps, q);
+    } catch (error) {
+      if (seq !== searchSeq) return;
+      resultsEl.textContent = '';
+      resultsEl.appendChild(h('div', 'empty', 'Search failed: ' + ((error && error.message) || String(error))));
+    }
+  }
+
+  // ---------- App detail page ----------
+
+  async function openDetail(id, seed) {
+    const base = seed || apps.find((a) => a.id === id) || installed.find((a) => a.id === id) || { id, name: 'App' };
+    currentDetail = base;
+    show('detail');
+    renderDetail(base, true);
+    try {
+      const res = await fetch(API + '/details?id=' + encodeURIComponent(id));
+      const data = await res.json().catch(() => null);
+      if (!res.ok || !data || !data.app) return;
+      if (!currentDetail || currentDetail.id !== id) return;
+      currentDetail = { ...base, ...data.app };
+      renderDetail(currentDetail, false);
+    } catch {}
+  }
+
+  function stat(value, label, star) {
+    const s = h('div', 'stat');
+    const b = h('b');
+    if (star) b.appendChild(svgIcon('i-star', 'star'));
+    b.appendChild(document.createTextNode(value || '—'));
+    s.appendChild(b);
+    s.appendChild(document.createTextNode(label));
+    return s;
+  }
+
+  function renderDetail(app, loading) {
+    detailEl.textContent = '';
+
+    const top = h('div', 'detail-top');
+    const back = h('button', 'icon-btn');
+    back.type = 'button';
+    back.setAttribute('aria-label', 'Back');
+    back.appendChild(svgIcon('i-back'));
+    back.addEventListener('click', () => {
+      if (qInput.value.trim() && lastResults.length) show('search');
+      else show('home');
+      if (view === 'search') renderSearchResults(lastResults, lastQuery);
+    });
+    top.appendChild(back);
+    top.appendChild(h('span', 'section-sub', 'App details'));
+    detailEl.appendChild(top);
+
+    const head = h('div', 'detail-app');
+    head.appendChild(iconEl(app, 'detail-icon'));
+    const info = h('div', 'detail-head');
+    info.appendChild(h('h1', 'detail-name', app.name));
+    if (app.developer) info.appendChild(h('div', 'detail-dev', app.developer));
+    else if (app.pinned) info.appendChild(h('div', 'detail-dev', 'Polestar Play'));
+    if (app.tagline) info.appendChild(h('div', 'detail-tag', app.tagline));
+
+    const stats = h('div', 'detail-stats');
+    stats.appendChild(stat(app.rating ? Number(app.rating).toFixed(1) : '', 'stars', true));
+    stats.appendChild(stat(app.downloads || '', 'Downloads'));
+    stats.appendChild(stat((app.categories || []).filter((c) => c !== 'Pinned')[0] || kindLabel(app), 'Category'));
+    info.appendChild(stats);
+
+    const installRow = h('div', 'detail-install');
+    const mainBtn = h('button', 'btn ' + (installLabel(app) === 'Open' ? 'btn-primary' : 'btn-primary'), installLabel(app));
+    mainBtn.type = 'button';
+    mainBtn.addEventListener('click', () => {
+      if (installLabel(app) === 'Open') {
+        launch(app);
+      } else {
+        install(app);
+        renderInstalled();
+        renderDetail(app, false);
+        showToast(app.name + ' installed. Tap Open to launch it.');
+      }
+    });
+    installRow.appendChild(mainBtn);
+    if (isInstalled(app.id) && !app.pinned) {
+      const rm = h('button', 'text-btn', 'Uninstall');
+      rm.type = 'button';
+      rm.addEventListener('click', () => {
+        uninstall(app.id);
+        renderInstalled();
+        renderDetail(app, false);
+      });
+      installRow.appendChild(rm);
+    }
+    const note = h('div', 'install-note', app.kind === 'web'
+      ? 'Runs in a cloud desktop session.'
+      : app.kind === 'android'
+        ? 'Boots a blank Android emulator in the cloud.'
+        : isInstalled(app.id) || app.pinned
+          ? 'Runs in the cloud. No download to your device.'
+          : 'Installs to your Polestar Play library and runs in the cloud.');
+    installRow.appendChild(note);
+    info.appendChild(installRow);
+    head.appendChild(info);
+    detailEl.appendChild(head);
+
+    if (loading) {
+      const l = h('div', 'detail-section');
+      l.appendChild(h('div', 'detail-about', 'Loading details...'));
+      detailEl.appendChild(l);
+      return;
+    }
+
+    const shots = app.screenshots || [];
+    if (shots.length) {
+      const wrap = h('div', 'shots');
+      for (const src of shots) {
+        const img = document.createElement('img');
+        img.loading = 'lazy';
+        img.alt = app.name + ' screenshot';
+        img.src = src;
+        img.addEventListener('error', () => img.remove());
+        wrap.appendChild(img);
+      }
+      detailEl.appendChild(wrap);
+    } else if (app.kind === 'web' || app.kind === 'android') {
+      const intro = h('div', 'detail-section');
+      intro.appendChild(h('h3', null, 'About this app'));
+      intro.appendChild(h('div', 'detail-about', app.about || app.tagline || ''));
+      detailEl.appendChild(intro);
+    }
+
+    const aboutText = app.description || app.about || '';
+    if (aboutText) {
+      const sec = h('div', 'detail-section');
+      sec.appendChild(h('h3', null, 'About this app'));
+      sec.appendChild(h('div', 'detail-about', aboutText));
+      detailEl.appendChild(sec);
+    }
+
+    const sec = h('div', 'detail-section');
+    sec.appendChild(h('h3', null, 'App info'));
+    const grid = h('div', 'info-grid');
+    const rows = [];
+    if (app.developer) rows.push(['Developer', app.developer]);
+    if (app.updated) rows.push(['Updated on', app.updated]);
+    if (app.version) rows.push(['Version', app.version]);
+    if (app.downloads) rows.push(['Downloads', app.downloads]);
+    if (app.rating) rows.push(['Rating', Number(app.rating).toFixed(1) + ' / 5' + (app.ratingCount ? ' · ' + app.ratingCount + ' reviews' : '')]);
+    if (app.package) rows.push(['Package', app.package]);
+    rows.push(['Type', kindLabel(app)]);
+    rows.push(['Source', app.kind === 'web' ? 'OffiDocs desktop' : app.source === 'play' || !app.pinned ? 'Google Play' : 'Polestar Play']);
+    for (const [k, v] of rows) {
+      const item = h('div', 'info-item');
+      item.appendChild(h('div', 'k', k));
+      item.appendChild(h('div', 'v', String(v)));
+      grid.appendChild(item);
+    }
+    sec.appendChild(grid);
+    detailEl.appendChild(sec);
+  }
+
+  // ---------- Session stream ----------
 
   function resetPeer() {
     intentionalClose = true;
@@ -271,28 +536,21 @@
     pendingCandidates = [];
     remoteSet = false;
     streamFocused = false;
-    if (disconnectTimer) {
-      clearTimeout(disconnectTimer);
-      disconnectTimer = null;
-    }
-    if (connectTimer) {
-      clearTimeout(connectTimer);
-      connectTimer = null;
-    }
-    if (moveRaf) {
-      cancelAnimationFrame(moveRaf);
-      moveRaf = 0;
-    }
+    [disconnectTimer, connectTimer, relayTimer, hintTimer].forEach((t) => t && clearTimeout(t));
+    disconnectTimer = connectTimer = relayTimer = hintTimer = null;
+    if (moveRaf) cancelAnimationFrame(moveRaf);
+    moveRaf = 0;
     movePending = false;
-    if (hintTimer) {
-      clearTimeout(hintTimer);
-      hintTimer = null;
-    }
     try {
       streamEl.pause();
     } catch {}
     streamEl.srcObject = null;
     streamEl.classList.remove('visible');
+    if (relayView) {
+      relayView.removeAttribute('src');
+      relayView.hidden = true;
+      relayView.classList.remove('visible');
+    }
     focusHint.hidden = true;
     connecting.hidden = false;
   }
@@ -314,6 +572,10 @@
   }
 
   function sendInput(obj) {
+    if (current && current.relay) {
+      sendSig({ type: 'input', ev: obj });
+      return;
+    }
     if (_dc && _dc.readyState === 'open') {
       try {
         _dc.send(JSON.stringify(obj));
@@ -323,29 +585,54 @@
 
   function onLive(sess) {
     if (current !== sess || sess.ended) return;
-    if (streamEl.classList.contains('visible')) return;
-    if (connectTimer) {
-      clearTimeout(connectTimer);
-      connectTimer = null;
-    }
-
+    if (sess.live && streamEl.classList.contains('visible')) return;
+    sess.live = true;
+    clearTimeout(connectTimer);
+    clearTimeout(relayTimer);
+    connectTimer = relayTimer = null;
     connecting.hidden = true;
-    streamEl.classList.add('visible');
-    streamEl.play().catch(() => {});
+    if (sess.relay && relayView) {
+      streamEl.classList.remove('visible');
+      relayView.hidden = false;
+      relayView.classList.add('visible');
+    } else {
+      if (relayView) relayView.classList.remove('visible');
+      streamEl.classList.add('visible');
+      streamEl.play().catch(() => {});
+    }
   }
 
-  function inputReady(sess) {
-    if (current !== sess || sess.ended) return;
-    focusHint.hidden = false;
-    focusHint.textContent = 'Click the stream to control the app. Press Esc to release.';
+  function switchToRelay(sess) {
+    if (!sess || sess.relay) return;
+    sess.relay = true;
+    if (pc) {
+      try {
+        pc.onicecandidate = null;
+        pc.ontrack = null;
+        pc.oniceconnectionstatechange = null;
+        pc.close();
+      } catch {}
+      pc = null;
+    }
+    _dc = null;
+    pendingCandidates = [];
+    remoteSet = false;
+    clearTimeout(disconnectTimer);
+    clearTimeout(relayTimer);
+    disconnectTimer = relayTimer = null;
+    connecting.hidden = false;
+    connectingText.textContent = 'Opening the relay stream...';
   }
 
-  // ---------- Input (viewer -> data channel -> runner) ----------
+  function requestRelay(sess) {
+    if (!sess || sess.ended || sess.relay) return;
+    sendSig({ type: 'relay_request' });
+  }
 
-  function videoPoint(event) {
-    const rect = streamEl.getBoundingClientRect();
-    const vw = streamEl.videoWidth || 16;
-    const vh = streamEl.videoHeight || 9;
+  function videoPoint(el, event) {
+    const rect = el.getBoundingClientRect();
+    const vw = el.videoWidth || el.naturalWidth || 16;
+    const vh = el.videoHeight || el.naturalHeight || 9;
     if (!rect.width || !rect.height) return { x: 0.5, y: 0.5 };
     const scale = Math.min(rect.width / vw, rect.height / vh);
     const rw = vw * scale;
@@ -371,64 +658,60 @@
   function releaseControl() {
     streamFocused = false;
     focusHint.hidden = true;
-    try {
-      if (document.pointerLockElement) document.exitPointerLock();
-    } catch {}
   }
 
-  streamEl.addEventListener('pointermove', (event) => {
-    if (!streamFocused) return;
-    queueMove(videoPoint(event));
-  });
-
-  streamEl.addEventListener('pointerdown', (event) => {
-    if (!_dc || _dc.readyState !== 'open') return;
-    event.preventDefault();
-    try {
-      streamEl.focus({ preventScroll: true });
-    } catch {}
-    if (!streamFocused) {
-      streamFocused = true;
-      focusHint.hidden = false;
-      focusHint.textContent = 'Control active. Press Esc to release the pointer.';
-      if (hintTimer) clearTimeout(hintTimer);
-      hintTimer = setTimeout(() => {
-        focusHint.hidden = true;
-      }, 2600);
-    }
-    const pt = videoPoint(event);
-    sendInput({ t: 'd', x: pt.x, y: pt.y, b: event.button === 2 ? 2 : 0 });
-  });
-
-  streamEl.addEventListener('pointerup', (event) => {
-    if (!streamFocused) return;
-    const pt = videoPoint(event);
-    sendInput({ t: 'u', x: pt.x, y: pt.y, b: event.button === 2 ? 2 : 0 });
-  });
-
-  streamEl.addEventListener('pointercancel', (event) => {
-    if (!streamFocused) return;
-    const pt = videoPoint(event);
-    sendInput({ t: 'u', x: pt.x, y: pt.y, b: 0 });
-  });
-
-  streamEl.addEventListener('contextmenu', (event) => event.preventDefault());
-
-  streamEl.addEventListener(
-    'wheel',
-    (event) => {
+  function bindSurface(el) {
+    if (!el) return;
+    el.addEventListener('pointermove', (event) => {
       if (!streamFocused) return;
+      queueMove(videoPoint(el, event));
+    });
+    el.addEventListener('pointerdown', (event) => {
+      if (current && !current.relay && (!_dc || _dc.readyState !== 'open')) return;
+      if (current && current.relay && !sigWs) return;
       event.preventDefault();
-      sendInput({ t: 'w', dy: event.deltaY > 0 ? 120 : -120 });
-    },
-    { passive: false }
-  );
+      if (!streamFocused) {
+        streamFocused = true;
+        focusHint.hidden = false;
+        focusHint.textContent = 'Control active. Press Esc to release the pointer.';
+        clearTimeout(hintTimer);
+        hintTimer = setTimeout(() => {
+          focusHint.hidden = true;
+        }, 2600);
+      }
+      const pt = videoPoint(el, event);
+      sendInput({ t: 'd', x: pt.x, y: pt.y, b: event.button === 2 ? 2 : 0 });
+    });
+    el.addEventListener('pointerup', (event) => {
+      if (!streamFocused) return;
+      const pt = videoPoint(el, event);
+      sendInput({ t: 'u', x: pt.x, y: pt.y, b: event.button === 2 ? 2 : 0 });
+    });
+    el.addEventListener('pointercancel', (event) => {
+      if (!streamFocused) return;
+      const pt = videoPoint(el, event);
+      sendInput({ t: 'u', x: pt.x, y: pt.y, b: 0 });
+    });
+    el.addEventListener('contextmenu', (event) => event.preventDefault());
+    el.addEventListener(
+      'wheel',
+      (event) => {
+        if (!streamFocused) return;
+        event.preventDefault();
+        sendInput({ t: 'w', dy: event.deltaY > 0 ? 120 : -120 });
+      },
+      { passive: false }
+    );
+  }
+
+  bindSurface(streamEl);
+  bindSurface(relayView);
 
   document.addEventListener(
     'keydown',
     (event) => {
       if (!streamFocused || !current || current.ended) return;
-      if (!_dc || _dc.readyState !== 'open') return;
+      if (!current.relay && (!_dc || _dc.readyState !== 'open')) return;
       event.preventDefault();
       event.stopPropagation();
       if (event.code === 'Escape') {
@@ -445,7 +728,7 @@
     'keyup',
     (event) => {
       if (!streamFocused || !current || current.ended) return;
-      if (!_dc || _dc.readyState !== 'open') return;
+      if (!current.relay && (!_dc || _dc.readyState !== 'open')) return;
       event.preventDefault();
       event.stopPropagation();
       if (event.code === 'Escape') return;
@@ -455,116 +738,24 @@
   );
 
   streamEl.addEventListener('playing', () => {
-    if (current && !current.ended) onLive(current);
+    if (current && !current.ended && !current.relay) onLive(current);
   });
-
-  // ---------- Overlay / session state ----------
-
-  function openOverlay(app) {
-    overlay.hidden = false;
-    document.body.style.overflow = 'hidden';
-    sessionTitleEl.textContent = app.name;
-    sessionSubEl.textContent = app.kind === 'demo' ? 'Built-in demo app' : 'UptoPlay · Android';
-    sessionCover.style.visibility = '';
-    sessionCover.onerror = () => {
-      sessionCover.style.visibility = 'hidden';
-    };
-    sessionCover.src = app.icon || '';
-    launchPanel.hidden = false;
-    streamWrap.hidden = true;
-    endedPanel.hidden = true;
-    launchActions.hidden = true;
-    launchSpinner.hidden = false;
-    launchTitle.textContent = 'Starting the cloud runner...';
-    launchText.textContent = app.kind === 'demo' ? 'Preparing the WebRTC streamer.' : 'Loading the UptoPlay page and Android player.';
-    launchSub.textContent = '';
-    timerEl.textContent = '20:00';
-    timerEl.classList.remove('warn');
-    qualitySel.value = String(preferredQuality);
-    qualitySel.disabled = true;
-    if (toastEl) toastEl.hidden = true;
-  }
-
-  function showLaunchError(title, text) {
-    if (!current) return;
-    launchPanel.hidden = false;
-    streamWrap.hidden = true;
-    endedPanel.hidden = true;
-    launchSpinner.hidden = true;
-    launchActions.hidden = false;
-    launchTitle.textContent = title || 'Could not start';
-    launchText.textContent = text || 'Try again.';
-    launchSub.textContent = '';
-  }
-
-  function closeOverlay() {
-    const sess = current;
-    if (sess) {
-      sess.ended = true;
-      try {
-        if (sess.abort) sess.abort.abort();
-      } catch {}
-      const uuid = sess.uuid;
-      sess.uuid = null;
-      if (uuid) quitRemote(uuid);
-    }
-    current = null;
-    if (tickTimer) {
-      clearInterval(tickTimer);
-      tickTimer = null;
-    }
-    if (pingTimer) {
-      clearInterval(pingTimer);
-      pingTimer = null;
-    }
-    resetPeer();
-    qualitySel.disabled = true;
-    overlay.hidden = true;
-    document.body.style.overflow = '';
-  }
-
-  function showEnded(title, text) {
-    const sess = current;
-    if (!sess || sess.ended) return;
-    sess.ended = true;
-    if (tickTimer) {
-      clearInterval(tickTimer);
-      tickTimer = null;
-    }
-    if (pingTimer) {
-      clearInterval(pingTimer);
-      pingTimer = null;
-    }
-    const uuid = sess.uuid;
-    sess.uuid = null;
-    try {
-      if (sess.abort) sess.abort.abort();
-    } catch {}
-    resetPeer();
-    if (uuid) quitRemote(uuid);
-    launchPanel.hidden = true;
-    streamWrap.hidden = true;
-    endedPanel.hidden = false;
-    endedTitle.textContent = title || 'Session ended';
-    endedText.textContent = text || 'Pick an app to start a new session.';
-    timerEl.textContent = '00:00';
-    timerEl.classList.remove('warn');
-    qualitySel.disabled = true;
-  }
 
   function timerTick(sess) {
     if (current !== sess || sess.ended) return;
-    const left = Math.max(0, Math.ceil((sess.endsAt - Date.now()) / 1000));
-    timerEl.textContent = fmt(left);
-    timerEl.classList.toggle('warn', left > 0 && left <= 60);
-    if (left <= 0) {
-      showEnded('Time limit reached.', 'Your session is over. Pick an app to start a new one.');
+    if (sess.maxSeconds > 0) {
+      const left = Math.max(0, Math.ceil((sess.endsAt - Date.now()) / 1000));
+      timerText.textContent = fmt(left);
+      timerEl.classList.toggle('warn', left > 0 && left <= 60);
+      if (left <= 0) showEnded('Time limit reached.', 'Your session is over. Tap the app again to start a new one.');
+    } else {
+      timerText.textContent = fmt((Date.now() - sess.startedAt) / 1000);
     }
   }
 
   function startTimers(sess) {
-    if (tickTimer) clearInterval(tickTimer);
-    if (pingTimer) clearInterval(pingTimer);
+    clearInterval(tickTimer);
+    clearInterval(pingTimer);
     timerTick(sess);
     tickTimer = setInterval(() => timerTick(sess), 250);
     pingTimer = setInterval(async () => {
@@ -576,29 +767,12 @@
           body: JSON.stringify({ uuid: sess.uuid }),
         });
         if (res.status === 404 || res.status === 410) {
-          if (current === sess && !sess.ended) {
-            showEnded('Session ended.', 'The app session closed on the server. Pick an app to start again.');
-          }
-          return;
-        }
-        if (!res.ok) return;
-        const data = await res.json().catch(() => null);
-        if (
-          data &&
-          Number.isFinite(data.session_time_limit_seconds) &&
-          Number.isFinite(data.session_time_used_seconds)
-        ) {
-          const left = Math.max(0, data.session_time_limit_seconds - data.session_time_used_seconds);
-          const localLeft = Math.max(0, (sess.endsAt - Date.now()) / 1000);
-          if (Math.abs(left - localLeft) > 3) sess.endsAt = Date.now() + left * 1000;
+          if (current === sess && !sess.ended) showEnded('Session ended.', 'The app session closed on the server.');
         }
       } catch {}
     }, 15000);
   }
 
-  // The server builds the signaling URL from its own view of the host. Behind a
-  // proxy or preview host that differs from the address in the browser, so keep
-  // the path and connect through the page's own origin.
   function sameOriginUrl(raw) {
     if (!raw) return raw;
     try {
@@ -615,14 +789,16 @@
     sigWs = ws;
     intentionalClose = false;
 
-    if (connectTimer) clearTimeout(connectTimer);
+    clearTimeout(connectTimer);
     connectTimer = setTimeout(() => {
-      if (current !== sess || sess.ended || streamEl.classList.contains('visible')) return;
-      showEnded(
-        'The stream did not connect in time.',
-        'The runner is not responding right now. Try again or pick another app.'
-      );
+      if (current !== sess || sess.ended || sess.live) return;
+      showEnded('The stream did not connect in time.', 'The runner is not responding right now. Try again.');
     }, 60000);
+
+    clearTimeout(relayTimer);
+    relayTimer = setTimeout(() => {
+      if (current === sess && !sess.ended && !sess.live) requestRelay(sess);
+    }, RELAY_AFTER_MS);
 
     ws.onopen = async () => {
       if (current !== sess || sess.ended) return;
@@ -631,17 +807,16 @@
         pendingCandidates = [];
         remoteSet = false;
         pc.addTransceiver('video', { direction: 'recvonly' });
-
         const dc = pc.createDataChannel('input', { ordered: true });
         dc.onopen = () => {
           _dc = dc;
           sess.dc = dc;
-          inputReady(sess);
+          focusHint.hidden = false;
+          focusHint.textContent = 'Click the stream to control the app. Press Esc to release.';
         };
         dc.onclose = () => {
           if (_dc === dc) _dc = null;
         };
-
         pc.ontrack = (event) => {
           if (!streamEl.srcObject) streamEl.srcObject = new MediaStream();
           streamEl.srcObject.addTrack(event.track);
@@ -651,31 +826,26 @@
           if (event.candidate) sendSig({ type: 'rtc_candidate', candidate: event.candidate.toJSON() });
         };
         pc.oniceconnectionstatechange = () => {
-          if (!pc || current !== sess || sess.ended) return;
+          if (!pc || current !== sess || sess.ended || sess.relay || sess.live) return;
           const state = pc.iceConnectionState;
           if (state === 'connected' || state === 'completed') {
-            if (disconnectTimer) {
-              clearTimeout(disconnectTimer);
-              disconnectTimer = null;
-            }
+            clearTimeout(disconnectTimer);
+            disconnectTimer = null;
             onLive(sess);
           } else if (state === 'failed') {
-            showEnded('Connection failed.', 'The app stream could not connect. Pick an app to try again.');
+            requestRelay(sess);
           } else if (state === 'disconnected') {
-            if (disconnectTimer) clearTimeout(disconnectTimer);
+            clearTimeout(disconnectTimer);
             disconnectTimer = setTimeout(() => {
-              if (pc && pc.iceConnectionState === 'disconnected' && current === sess && !sess.ended) {
-                showEnded('Connection lost.', 'The app stream disconnected. Pick an app to start again.');
-              }
+              if (pc && pc.iceConnectionState === 'disconnected' && current === sess && !sess.ended && !sess.relay) requestRelay(sess);
             }, 4000);
           }
         };
-
         const offer = await pc.createOffer();
         await pc.setLocalDescription(offer);
         sendSig({ type: 'rtc_offer', sdp: { type: 'offer', sdp: offer.sdp } });
       } catch {
-        showEnded('Connection failed.', 'Could not create the WebRTC connection.');
+        requestRelay(sess);
       }
     };
 
@@ -688,13 +858,22 @@
         return;
       }
       if (!msg) return;
-
+      if (msg.type === 'relay_on') {
+        switchToRelay(sess);
+        return;
+      }
+      if (msg.type === 'relay_frame' && msg.data) {
+        if (!sess.relay) switchToRelay(sess);
+        if (relayView) relayView.src = 'data:image/jpeg;base64,' + msg.data;
+        onLive(sess);
+        return;
+      }
       if (msg.type === 'session_error') {
         sess.ended = true;
         sess.uuid = null;
         resetPeer();
         streamWrap.hidden = true;
-        showLaunchError('Could not connect to the app.', msg.message || 'The app did not start. Try again or pick another app.');
+        showLaunchError('Could not open the app.', msg.message || 'The app did not start. Try again.');
         return;
       }
       if (msg.type === 'session_end') {
@@ -702,19 +881,17 @@
         return;
       }
       if (msg.type === 'rtc_answer') {
-        if (!pc) return;
+        if (!pc || sess.relay) return;
         const answer = msg.sdp && msg.sdp.sdp ? msg.sdp : { type: 'answer', sdp: msg.sdp };
         const currentPc = pc;
         try {
           await currentPc.setRemoteDescription(new RTCSessionDescription(answer));
           if (pc !== currentPc) return;
           remoteSet = true;
-          for (const candidate of pendingCandidates.splice(0)) {
-            currentPc.addIceCandidate(new RTCIceCandidate(candidate)).catch(() => {});
-          }
+          for (const candidate of pendingCandidates.splice(0)) currentPc.addIceCandidate(new RTCIceCandidate(candidate)).catch(() => {});
         } catch {}
       } else if (msg.type === 'rtc_candidate' && msg.candidate) {
-        if (!pc) return;
+        if (!pc || sess.relay) return;
         const candidate = typeof msg.candidate === 'string' ? { candidate: msg.candidate } : msg.candidate;
         if (!remoteSet) pendingCandidates.push(candidate);
         else pc.addIceCandidate(new RTCIceCandidate(candidate)).catch(() => {});
@@ -722,15 +899,66 @@
     };
 
     ws.onclose = () => {
-      if (current === sess && !sess.ended && !intentionalClose) {
-        showEnded('Connection closed.', 'The app stream closed. Pick an app to start again.');
-      }
+      if (current === sess && !sess.ended && !intentionalClose) showEnded('Connection closed.', 'The app stream closed. Open the app again to start a new session.');
     };
     ws.onerror = () => {
-      if (current === sess && !sess.ended && !intentionalClose) {
-        showEnded('Connection error.', 'The app stream could not connect. Pick an app to try again.');
-      }
+      if (current === sess && !sess.ended && !intentionalClose) showEnded('Connection error.', 'The app stream could not connect. Try again.');
     };
+  }
+
+  function showLaunchError(title, text) {
+    if (!current) return;
+    launchPanel.hidden = false;
+    streamWrap.hidden = true;
+    endedPanel.hidden = true;
+    launchSpinner.hidden = true;
+    launchActions.hidden = false;
+    launchTitle.textContent = title || 'Could not start';
+    launchText.textContent = text || 'Try again.';
+    launchSub.textContent = '';
+  }
+
+  function closeSession() {
+    const sess = current;
+    if (sess) {
+      sess.ended = true;
+      try {
+        if (sess.abort) sess.abort.abort();
+      } catch {}
+      const uuid = sess.uuid;
+      sess.uuid = null;
+      if (uuid) quitRemote(uuid);
+    }
+    current = null;
+    clearInterval(tickTimer);
+    clearInterval(pingTimer);
+    tickTimer = pingTimer = null;
+    resetPeer();
+    overlay.hidden = true;
+    document.body.style.overflow = '';
+  }
+
+  function showEnded(title, text) {
+    const sess = current;
+    if (!sess || sess.ended) return;
+    sess.ended = true;
+    clearInterval(tickTimer);
+    clearInterval(pingTimer);
+    tickTimer = pingTimer = null;
+    const uuid = sess.uuid;
+    sess.uuid = null;
+    try {
+      if (sess.abort) sess.abort.abort();
+    } catch {}
+    resetPeer();
+    if (uuid) quitRemote(uuid);
+    launchPanel.hidden = true;
+    streamWrap.hidden = true;
+    endedPanel.hidden = false;
+    endedTitle.textContent = title || 'Session ended';
+    endedText.textContent = text || 'Open the app again to start a new session.';
+    timerText.textContent = '00:00';
+    timerEl.classList.remove('warn');
   }
 
   async function beginStream(sess) {
@@ -750,26 +978,12 @@
       return showLaunchError('Could not open the stream.', (error && error.message) || String(error));
     }
     if (current !== sess || sess.ended) return;
-    if (!res.ok || !data) {
-      return showLaunchError('Could not open the stream.', (data && data.error) || 'HTTP ' + res.status);
-    }
+    if (!res.ok || !data) return showLaunchError('Could not open the stream.', (data && data.error) || 'HTTP ' + res.status);
 
     sess.active = true;
-    sess.maxSeconds = Number(data.max_seconds) || 1200;
-    sess.endsAt = Date.now() + sess.maxSeconds * 1000;
-
-    const requested = Number(data.requested_quality) || sess.quality;
-    if (data.quality && QUALITY_LABELS[data.quality]) sess.quality = Number(data.quality);
-    qualitySel.value = String(sess.quality);
-    qualitySel.disabled = false;
-    if (sess.quality !== requested) {
-      showToast(
-        (QUALITY_LABELS[requested] || 'That') +
-          ' quality is not available; using ' +
-          (QUALITY_LABELS[sess.quality] || sess.quality) +
-          '.'
-      );
-    }
+    sess.maxSeconds = Number(data.max_seconds) || 0;
+    sess.startedAt = Date.now();
+    sess.endsAt = sess.maxSeconds > 0 ? sess.startedAt + sess.maxSeconds * 1000 : 0;
 
     launchPanel.hidden = true;
     endedPanel.hidden = true;
@@ -781,28 +995,46 @@
     setupStream(sess, data.ice_servers || [], sameOriginUrl(data.signaling_ws));
   }
 
-  async function startLaunch(app) {
-    if (current) closeOverlay();
+  async function launch(app) {
+    if (current) closeSession();
     const sess = {
       app,
       uuid: null,
       abort: new AbortController(),
       active: false,
       ended: false,
-      maxSeconds: 1200,
+      live: false,
+      relay: false,
+      maxSeconds: 0,
+      startedAt: Date.now(),
       endsAt: 0,
-      quality: preferredQuality,
       dc: null,
     };
     current = sess;
-    openOverlay(app);
+
+    overlay.hidden = false;
+    document.body.style.overflow = 'hidden';
+    sessionCover.src = app.icon || '';
+    sessionCover.style.visibility = app.icon ? '' : 'hidden';
+    sessionTitle.textContent = app.name;
+    sessionSub.textContent = app.kind === 'web' ? 'Cloud desktop' : app.kind === 'android' ? 'Android emulator' : 'Android in the cloud';
+    timerText.textContent = '00:00';
+    timerEl.classList.remove('warn');
+    launchPanel.hidden = false;
+    launchSpinner.hidden = false;
+    launchActions.hidden = true;
+    streamWrap.hidden = true;
+    endedPanel.hidden = true;
+    launchTitle.textContent = 'Starting your cloud session...';
+    launchText.textContent = app.kind === 'web' ? 'Booting the desktop app.' : app.kind === 'android' ? 'Booting Android.' : 'Preparing the Android player for ' + app.name + '.';
+    launchSub.textContent = 'You do not need to enter anything.';
 
     let res = null;
     try {
       res = await fetch(API + '/createSession', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ app_id: app.id, quality: sess.quality }),
+        body: JSON.stringify({ app_id: app.id }),
         signal: sess.abort.signal,
       });
     } catch (error) {
@@ -810,7 +1042,6 @@
       return showLaunchError('Could not reach the launcher service.', (error && error.message) || String(error));
     }
     if (current !== sess || sess.ended) return;
-
     if (!res.ok || !res.body) {
       let msg = 'HTTP ' + res.status;
       try {
@@ -826,7 +1057,6 @@
     let buf = '';
     let finished = false;
     let errored = false;
-
     try {
       for (;;) {
         const chunk = await reader.read();
@@ -843,7 +1073,6 @@
           const line = buf.slice(0, idx).trim();
           buf = buf.slice(idx + 1);
           if (!line) continue;
-
           let msg = null;
           try {
             msg = JSON.parse(line);
@@ -851,22 +1080,10 @@
             continue;
           }
           if (msg.uuid) sess.uuid = msg.uuid;
-
-          if (msg.status === 'creating') {
-            launchTitle.textContent = 'Starting the cloud runner...';
-            launchText.textContent = 'Booting a private runner for ' + app.name + '.';
-            launchSub.textContent = '';
-          } else if (msg.status === 'preparing_runner') {
-            launchTitle.textContent = app.kind === 'demo' ? 'Preparing the demo...' : 'Opening the app...';
-            launchText.textContent =
-              app.kind === 'demo'
-                ? 'Starting the WebRTC streamer.'
-                : 'Loading the UptoPlay page and the Android player.';
-            launchSub.textContent = 'You do not need to enter anything.';
-          } else if (msg.status === 'ready') {
+          if (msg.status === 'ready') {
             finished = true;
-            launchTitle.textContent = 'Runner ready';
-            launchText.textContent = 'Opening the WebRTC stream...';
+            launchTitle.textContent = 'Ready';
+            launchText.textContent = 'Opening the stream...';
             await beginStream(sess);
           } else if (msg.status === 'error') {
             errored = true;
@@ -879,64 +1096,57 @@
       if (error && error.name === 'AbortError') return;
       return showLaunchError('Launch stopped.', (error && error.message) || String(error));
     }
-
     if (current !== sess || sess.ended) return;
-    if (!finished && !errored) {
-      showLaunchError('Launch stopped.', 'The runner closed before the app was ready. Try again.');
-    }
+    if (!finished && !errored) showLaunchError('Launch stopped.', 'The runner closed before the app was ready. Try again.');
   }
 
   // ---------- UI wiring ----------
 
-  qInput.addEventListener('input', () => {
-    query = qInput.value || '';
-    render();
-  });
-
-  qualitySel.addEventListener('change', async () => {
-    const sess = current;
-    const grade = Number(qualitySel.value);
-    if (!sess || !sess.uuid || !sess.active || sess.ended) return;
-    if (grade === sess.quality) return;
-    const previous = sess.quality;
-    qualitySel.disabled = true;
-    try {
-      const res = await fetch(API + '/setQuality', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ uuid: sess.uuid, quality: grade }),
-      });
-      const data = await res.json().catch(() => null);
-      if (!res.ok || !data || !data.ok) {
-        throw new Error((data && data.error) || 'HTTP ' + res.status);
+  qInput.addEventListener('input', onSearchInput);
+  qInput.addEventListener('keydown', (event) => {
+    if (event.key === 'Escape') {
+      qInput.value = '';
+      clearQ.hidden = true;
+      show('home');
+    } else if (event.key === 'Enter') {
+      const q = qInput.value.trim();
+      if (q) {
+        if (searchTimer) clearTimeout(searchTimer);
+        runSearch(q);
       }
-      sess.quality = Number(data.quality) || grade;
-      qualitySel.value = String(sess.quality);
-      try {
-        localStorage.setItem('uptoplayQuality', String(sess.quality));
-      } catch {}
-      showToast('Stream quality: ' + (data.label || QUALITY_LABELS[sess.quality] || sess.quality) + '.');
-    } catch (error) {
-      if (current === sess && !sess.ended) qualitySel.value = String(previous);
-      showToast((error && error.message) || 'Could not change the stream quality.');
-    } finally {
-      if (current === sess && !sess.ended) qualitySel.disabled = false;
     }
   });
+  clearQ.addEventListener('click', () => {
+    qInput.value = '';
+    clearQ.hidden = true;
+    lastResults = [];
+    show('home');
+    qInput.focus();
+  });
+  homeBtn.addEventListener('click', () => {
+    qInput.value = '';
+    clearQ.hidden = true;
+    lastResults = [];
+    show('home');
+  });
+  refreshBtn.addEventListener('click', () => loadFeed(true));
 
-  exitBtn.addEventListener('click', closeOverlay);
-  backBtn.addEventListener('click', closeOverlay);
-  endedBackBtn.addEventListener('click', closeOverlay);
+  exitBtn.addEventListener('click', closeSession);
+  backFromSession.addEventListener('click', closeSession);
+  backBtn.addEventListener('click', closeSession);
+  endedBackBtn.addEventListener('click', () => {
+    const app = current && current.app;
+    closeSession();
+    if (app) openDetail(app.id, app);
+  });
   retryBtn.addEventListener('click', () => {
     const app = current && current.app;
-    closeOverlay();
-    if (app) startLaunch(app);
+    closeSession();
+    if (app) launch(app);
   });
 
-  document.addEventListener('visibilitychange', () => {
-    if (document.hidden || !current || !current.active || current.ended) return;
-    const left = Math.max(0, Math.ceil((current.endsAt - Date.now()) / 1000));
-    timerEl.textContent = fmt(left);
+  window.addEventListener('scroll', () => {
+    topbar.classList.toggle('scrolled', window.scrollY > 2);
   });
 
   window.addEventListener('pagehide', () => {
@@ -951,5 +1161,5 @@
     } catch {}
   });
 
-  loadFeeds(false);
+  loadFeed(false);
 })();
