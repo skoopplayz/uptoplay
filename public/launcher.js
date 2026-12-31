@@ -328,6 +328,7 @@
       clearTimeout(connectTimer);
       connectTimer = null;
     }
+
     connecting.hidden = true;
     streamEl.classList.add('visible');
     streamEl.play().catch(() => {});
@@ -595,6 +596,20 @@
     }, 15000);
   }
 
+  // The server builds the signaling URL from its own view of the host. Behind a
+  // proxy or preview host that differs from the address in the browser, so keep
+  // the path and connect through the page's own origin.
+  function sameOriginUrl(raw) {
+    if (!raw) return raw;
+    try {
+      const parsed = new URL(raw, location.href);
+      const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+      return proto + '//' + location.host + parsed.pathname + parsed.search;
+    } catch {
+      return raw;
+    }
+  }
+
   function setupStream(sess, iceServers, signalingWs) {
     const ws = new WebSocket(signalingWs);
     sigWs = ws;
@@ -763,7 +778,7 @@
     connectingText.textContent = 'Connecting to the runner...';
     resetPeer();
     startTimers(sess);
-    setupStream(sess, data.ice_servers || [], data.signaling_ws);
+    setupStream(sess, data.ice_servers || [], sameOriginUrl(data.signaling_ws));
   }
 
   async function startLaunch(app) {
