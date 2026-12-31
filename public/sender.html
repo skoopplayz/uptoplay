@@ -1,0 +1,23 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>UptoPlay Streamer</title>
+  <style>
+    html, body { margin: 0; height: 100%; background: #000; overflow: hidden; }
+    #view { display: block; width: 100vw; height: 100vh; object-fit: contain; background: #000; }
+    #status {
+      position: fixed; left: 8px; bottom: 6px;
+      color: #8a8f98; font: 11px ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+      opacity: .8; pointer-events: none;
+    }
+  </style>
+</head>
+<body>
+  <canvas id="view" width="960" height="540"></canvas>
+  <div id="status">Starting streamer...</div>
+  <script src="/uptoplay/demo.js"></script>
+  <script src="/uptoplay/sender.js"></script>
+</body>
+</html>
