@@ -36,6 +36,12 @@
   let snapCtx = null;
   let hasAppFrame = false;
   let appRefreshTimer = null;
+  // Relay fallback: frames go to the viewer over the WebSocket when WebRTC
+  // cannot connect (strict NAT or a host with UDP blocked).
+  let relay = false;
+  let relayTimer = null;
+  const RELAY_MAX_FPS = 10;
+  const RELAY_JPEG = 0.5;
 
   function setStatus(text) {
     statusEl.textContent = text;
@@ -58,7 +64,7 @@
     ctx.textAlign = 'center';
     ctx.fillStyle = '#e5e7eb';
     ctx.font = '600 32px ui-sans-serif, system-ui, sans-serif';
-    ctx.fillText(String(title || 'UptoPlay Cloud').slice(0, 42), W / 2, H / 2 - 6);
+    ctx.fillText(String(title || 'Polestar Play').slice(0, 42), W / 2, H / 2 - 6);
     ctx.fillStyle = '#7c8798';
     ctx.font = '16px ui-sans-serif, system-ui, sans-serif';
     ctx.fillText(String(sub || '').slice(0, 80), W / 2, H / 2 + 30);
@@ -161,10 +167,11 @@
       }
     };
     pc.onconnectionstatechange = () => {
-      if (!pc || closed) return;
+      if (!pc || closed || relay) return;
       setStatus('Peer: ' + pc.connectionState);
       if (pc.connectionState === 'failed') {
-        send({ type: 'stream_error', message: 'The WebRTC connection failed.' });
+        // Do not end the session: ask the server to switch to relay mode.
+        send({ type: 'relay_request' });
       }
     };
 
@@ -196,6 +203,40 @@
 
     pc.addTrack(track, stream);
     applyQuality(quality);
+  }
+
+  function enableRelay() {
+    if (closed) return;
+    if (!relay) {
+      relay = true;
+      try {
+        if (dc) dc.close();
+      } catch {}
+      try {
+        if (pc) pc.close();
+      } catch {}
+      pc = null;
+      dc = null;
+      setStatus('Relay stream');
+    }
+    startRelayLoop();
+  }
+
+  function startRelayLoop() {
+    if (relayTimer) return;
+    const tick = () => {
+      relayTimer = null;
+      if (closed || !relay) return;
+      try {
+        const url = canvas.toDataURL('image/jpeg', RELAY_JPEG);
+        const comma = url.indexOf(',');
+        if (comma > 0) send({ type: 'relay_frame', data: url.slice(comma + 1), w: W, h: H });
+      } catch {}
+      const q = QUALITY[quality] || QUALITY[7];
+      const fps = Math.max(2, Math.min(q.fps || RELAY_MAX_FPS, RELAY_MAX_FPS));
+      relayTimer = setTimeout(tick, Math.round(1000 / fps));
+    };
+    relayTimer = setTimeout(tick, 0);
   }
 
   function onControl(event) {
@@ -236,6 +277,8 @@
     if (closed) return;
     closed = true;
     clearInterval(appRefreshTimer);
+    clearTimeout(relayTimer);
+    relayTimer = null;
     try {
       if (demo) demo.stop();
     } catch {}
@@ -256,7 +299,7 @@
     if (closed) return;
     const proto = location.protocol === 'https:' ? 'wss' : 'ws';
     const socket = new WebSocket(
-      `${proto}://${location.host}/uptoplay/v1/rtc/${encodeURIComponent(sessionId)}?role=sender`
+      `${proto}://${location.host}/polestar/v1/rtc/${encodeURIComponent(sessionId)}?role=sender`
     );
     ws = socket;
     socket.onopen = () => {
@@ -279,8 +322,12 @@
       } else if (msg.type === 'set_quality') {
         quality = Number(msg.quality) || 7;
         applyQuality(quality);
+      } else if (msg.type === 'relay_on') {
+        enableRelay();
+      } else if (msg.type === 'relay_input') {
+        if (config && config.kind === 'demo' && demo && msg.ev) demo.input(msg.ev);
       } else if (msg.type === 'rtc_offer') {
-        onOffer(msg);
+        if (!relay) onOffer(msg);
       } else if (msg.type === 'rtc_candidate' && msg.candidate) {
         const candidate = typeof msg.candidate === 'string' ? { candidate: msg.candidate } : msg.candidate;
         if (!remoteSet) pendingCandidates.push(candidate);
