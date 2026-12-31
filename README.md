@@ -1,67 +1,86 @@
-# UptoPlay Cloud
+# Polestar Play
 
-UptoPlay Cloud is a cloud app launcher in the style of
-[Kyro Cloud](https://github.com/algebra2day/Kyro-Cloud), built around
-[uptoplay.net](https://www.uptoplay.net/). It fetches the UptoPlay app feed
-(Android games and other cloud apps), starts a cloud runner for the selected
-app, and streams that app to the browser with WebRTC.
+Polestar Play is a cloud app launcher with a Google Play style look. You can
+search the Google Play Store, open an app page for any result (icon, developer,
+rating, downloads, screenshots, description and app info), install apps to your
+own library and launch them in a cloud session that streams to your browser.
 
-It includes a demo launcher (the web UI) and two built-in demo apps that run
-through the same WebRTC video + input channel, so the pipeline can be shown
-even when UptoPlay or its Android player is unreachable.
+It runs on Node.js and streams with WebRTC. When a direct WebRTC connection is
+not possible, it falls back to a JPEG relay over the same WebSocket.
 
 ## Features
 
-- Fetches the UptoPlay feed: Featured, Action, Arcade, Board, Casual, Puzzle,
-  Simulation, Sports, Strategy, Word and Unblocked (about 500 apps).
-- Search and category filters in the launcher.
-- Cloud runner per session: opens the UptoPlay app page and the ApkOnline
-  Android player in a headless Chromium, then streams its screen.
-- WebRTC video from the runner to the browser, plus a WebRTC data channel for
-  mouse, wheel and keyboard input.
-- Stream quality grades: Speed, Standard, High, Very-High, Top.
-- Built-in demo apps (Neon Pong, Bubble Pop) rendered by the streamer itself.
-- Session limits (20 minutes), idle cleanup and session reaping.
-- REST API and WebSocket signaling, same shape as Kyro Cloud.
+- **White Google Play style UI**: Play colors (`#01875f` green, white
+  background), a pinned row, an Installed row, a top apps grid, search results
+  and a full app detail page per app.
+- **Play Store search**: `GET /polestar/v1/search?q=...` reads live results from
+  the public Google Play Store pages. No API key is needed.
+- **App pages**: `GET /polestar/v1/details?pkg=...` returns official icon,
+  developer, rating, downloads, size/update info, screenshots and description.
+- **Installs**: apps you install are saved in your browser library
+  (`localStorage`) and shown in the Installed row. Open them from there or from
+  their app page.
+- **Pinned apps**: Android Emulator, Roblox, WhatsApp, Instagram, TikTok,
+  Facebook, YouTube, Snapchat, X, Discord, Telegram, Chromium and Firefox.
+  Social apps and Roblox use their official Play Store icons. Android Emulator
+  uses the official Android robot logo.
+- **OffiDocs desktop apps**: Chromium and Firefox run from OffiDocs cloud
+  desktop sessions.
+- **No session time limit**: sessions run until you exit. The timer counts up.
+  Set `UPTOPLAY_MAX_SESSION_SECONDS` to add a cap.
+- **Stream**: WebRTC video with a data channel for mouse, wheel and keyboard
+  input, plus automatic relay fallback for hosts behind strict NAT or with UDP
+  blocked.
+- **Clean player pages**: the runner blocks ad networks and ad banners, removes
+  ad frames and hides third-party branding from streamed pages. Android sessions
+  never open an ad wrapper or redirect page.
+- No demo apps and no quality selector.
 
 ## How it works
 
-1. `feeds.js` downloads the UptoPlay feed pages and parses app links
-   (`/<slug>-online-game/<package>`), names, icons and categories. The result
-   is cached in `feeds-cache.json` (6 hours by default).
-2. The launcher calls `POST /uptoplay/v1/createSession`. The server starts a
-   runner in a headless Chromium:
-   - a **sender browser** loads `/uptoplay/sender.html`, which is the WebRTC
-     peer that owns a canvas and the video track;
-   - for UptoPlay apps, an **app browser** loads the UptoPlay app page and the
-     ApkOnline Android player (`/runapk/create-androidapk.html?...&titleapp=<package>`),
-     then the runner sends its screenshots to the sender canvas;
-   - for demo apps, the sender draws the app directly on the canvas.
-3. `POST /uptoplay/v1/startSession` returns ICE servers and the signaling
-   WebSocket URL. The browser is the WebRTC offerer; the sender answers.
-   Video goes through WebRTC. Input goes over a WebRTC data channel (`input`)
-   to the sender, then to the runner, which drives the app page with Playwright.
-4. `POST /uptoplay/v1/setQuality` changes the WebRTC bitrate and frame rate.
-
-The stream is peer-to-peer, so only signaling and the screenshot relay pass
-through the server.
+1. `play.js` handles the catalog:
+   - scrapes Play Store search and app detail pages and caches the result in
+     `play-cache.json` (git-ignored);
+   - defines the pinned apps and the OffiDocs desktop apps;
+   - fills pinned social app icons from the Play Store (official icons).
+   `feeds.js` adds a public catalog of extra cloud apps (about 500 entries),
+   read from public feed pages and cached in `feeds-cache.json`.
+2. The launcher calls `POST /polestar/v1/createSession` with `app_id`
+   (`ps:<package>`, `pin:<name>`, `web:chromium`, `web:firefox`, or a catalog
+   id). The server starts a runner in headless Chromium:
+   - a **sender browser** loads `/polestar/sender.html`, the WebRTC peer that
+     owns the canvas and the video track;
+   - a **web app** (Chromium, Firefox) loads its OffiDocs page; a **Play Store
+     or pinned Android app** loads the clean local session page
+     `/polestar/android-player.html`, or your own emulator embed when
+     `POLESTAR_ANDROID_PLAYER` is set;
+   - all requests to known ad networks and ad banners are blocked, and an
+     injected script hides ad slots, removes ad frames and replaces third-party
+     branding with Polestar Play;
+   - the runner sends page frames to the sender and drives the page with
+     Playwright for viewer input.
+3. `POST /polestar/v1/startSession` returns ICE servers and the WebSocket URL.
+   The browser is the WebRTC offerer; the sender answers. Input goes over the
+   data channel to the sender and then to the runner.
+4. When WebRTC is not live after 5 seconds (or ICE fails), the viewer sends
+   `relay_request`. The server turns on relay mode, the sender streams JPEG
+   frames over the WebSocket and the viewer sends input on the same socket.
 
 ## Project structure
 
 ```
-uptoplay/
 ├── server.js              Express API, sessions, WebSocket signaling
-├── runner.js              Headless Chromium runner (sender + app page, input)
-├── feeds.js               UptoPlay feed fetcher and demo app entries
+├── runner.js              Headless Chromium runner, ad blocking, page clean-up
+├── play.js                Play Store search/details, pinned apps, OffiDocs apps
+├── feeds.js               Public cloud app catalog feed
 ├── public/
-│   ├── launcher.html      Demo launcher UI
+│   ├── launcher.html      Launcher UI (white Google Play style)
 │   ├── launcher.css
-│   ├── launcher.js        Feed list, WebRTC viewer, input capture
+│   ├── launcher.js        Home, search, app page, installs, stream viewer
 │   ├── sender.html        Streamer page loaded by the runner
 │   ├── sender.js          WebRTC sender, canvas frames, data channel
-│   ├── demo.js            Built-in demo apps (Neon Pong, Bubble Pop)
-│   ├── demo-pong.svg
-│   └── demo-bubbles.svg
+│   ├── android-player.html Clean Android session page (local, no ads)
+│   └── icon-*.svg         Pinned app fallback icons
 ├── package.json
 ├── install.sh
 └── README.md
@@ -70,14 +89,12 @@ uptoplay/
 ## Requirements
 
 - Node.js 18 or newer
-- Linux host (Ubuntu 22.04+ / Debian 12+ recommended for a VPS)
-- Chromium for `playwright-core` (installed by `install.sh`)
-- Internet access from the server to `www.uptoplay.net` (and
-  `www.apkonline.net` for the Android player)
-- Optional: a domain and HTTPS reverse proxy (Caddy, Nginx)
-- Optional: a TURN server for browsers behind strict NAT
+- Chromium for `playwright-core` (`install.sh` installs it, or run
+  `npx playwright-core install chromium`)
+- Internet access from the server to `play.google.com`, `www.offidocs.com`
+  and the public catalog feed
 
-## Installation
+## Install and run locally
 
 ```bash
 git clone https://github.com/skoopplayz/uptoplay.git
@@ -87,78 +104,68 @@ chmod +x install.sh
 npm start
 ```
 
-Open the launcher:
+Open the launcher in your browser:
 
 ```
-http://127.0.0.1:3000/uptoplay/launcher.html
+http://127.0.0.1:3000/polestar/launcher.html
 ```
 
-The server listens on `0.0.0.0:3000` by default. Set `UPTOPLAY_PORT` and
-`UPTOPLAY_HOST` to change it.
-
-### Keeping it running (PM2)
-
-```bash
-npm install -g pm2
-pm2 start server.js --name uptoplay-cloud
-pm2 save
-pm2 startup
-```
-
-### HTTPS
-
-WebRTC and the signaling WebSocket work on plain HTTP for local tests, but a
-public deployment should use HTTPS. Example Caddyfile:
-
-```
-cloud.example.com {
-    reverse_proxy 127.0.0.1:3000
-}
-```
-
-The server reads `X-Forwarded-Proto` to build `wss://` signaling URLs.
+The server listens on `0.0.0.0:3000` by default. Keep it on localhost by
+setting `UPTOPLAY_HOST=127.0.0.1`.
 
 ## Configuration
 
 | Variable | Default | What it does |
 | --- | --- | --- |
 | `UPTOPLAY_PORT` | `3000` | HTTP port (`PORT` also works) |
-| `UPTOPLAY_HOST` | `0.0.0.0` | Bind address |
+| `UPTOPLAY_HOST` | `0.0.0.0` | Bind address (`127.0.0.1` for localhost only) |
 | `UPTOPLAY_CHROME` | auto | Chromium executable path |
-| `UPTOPLAY_PROXY` | none | Proxy for the runner browser, e.g. `http://host:port` |
+| `UPTOPLAY_PROXY` | none | Proxy for the runner browser |
 | `UPTOPLAY_MAX_SESSIONS` | `3` | Max concurrent sessions |
-| `UPTOPLAY_MAX_SESSION_SECONDS` | `1200` | Session length limit |
-| `UPTOPLAY_QUALITY` | `7` | Default quality grade (6–10) |
-| `UPTOPLAY_FEED_TTL_MS` | `21600000` | Feed cache lifetime (6 hours) |
+| `UPTOPLAY_MAX_SESSION_SECONDS` | `0` | Session length limit; `0` = no limit |
+| `UPTOPLAY_FEED_TTL_MS` | `21600000` | Catalog cache lifetime (6 hours) |
 | `UPTOPLAY_TURN_URL` | none | TURN URL(s), comma separated |
 | `UPTOPLAY_TURN_USER` | none | TURN username |
 | `UPTOPLAY_TURN_PASS` | none | TURN password |
+| `POLESTAR_ANDROID_PLAYER` | none | Emulator embed URL template for Android apps; `{pkg}` becomes the package name |
+| `POLESTAR_APK_URL` | none | Direct APK URL template; `{pkg}` becomes the package name |
+
+The `UPTOPLAY_*` names are legacy internal variable names kept for
+compatibility. They are not visible in the UI.
 
 ## API endpoints
 
 | Endpoint | Description |
 | --- | --- |
-| `GET /uptoplay/v1/health` | Server status, session count |
-| `GET /uptoplay/v1/feeds?refresh=1` | UptoPlay app feed and categories |
-| `GET /uptoplay/v1/app?id=<app_id>` | One app entry with details |
-| `POST /uptoplay/v1/createSession` | Start a runner (NDJSON progress) |
-| `POST /uptoplay/v1/startSession` | Open the WebRTC stream |
-| `POST /uptoplay/v1/pingSession` | Keep a session alive |
-| `POST /uptoplay/v1/setQuality` | Change stream quality |
-| `POST /uptoplay/v1/quitSession` | End a session |
-| `WS /uptoplay/v1/rtc/<uuid>?role=viewer` | Viewer signaling |
-| `WS /uptoplay/v1/rtc/<uuid>?role=sender` | Streamer signaling (runner only) |
+| `GET /polestar/v1/health` | Server status, session count |
+| `GET /polestar/v1/feeds?refresh=1` | Pinned apps and catalog apps |
+| `GET /polestar/v1/search?q=<text>` | Live Google Play Store search |
+| `GET /polestar/v1/details?pkg=<package>` | Play Store app details |
+| `GET /polestar/v1/app?id=<app_id>` | One app entry |
+| `POST /polestar/v1/createSession` | Start a runner (NDJSON progress) |
+| `POST /polestar/v1/startSession` | Open the stream |
+| `POST /polestar/v1/pingSession` | Keep a session alive |
+| `POST /polestar/v1/quitSession` | End a session |
+| `WS /polestar/v1/rtc/<uuid>?role=viewer` | Viewer signaling |
+| `WS /polestar/v1/rtc/<uuid>?role=sender` | Streamer signaling (runner only) |
 
 ## Notes and limits
 
-- UptoPlay app entries point at the ApkOnline Android player
-  (`www.apkonline.net/runapk/...`). If that player cannot be reached from the
-  server, the runner keeps the UptoPlay app page as the stream source.
-- Real Android gameplay speed depends on the remote player and the screenshot
-  relay. Demo apps run fully in the runner browser and are the fastest way to
-  check the WebRTC path.
+- **APK run location**: Play Store apps are matched by package name. This
+  project does not download or upload APKs to a device. To run Android apps in
+  a real emulator, set `POLESTAR_ANDROID_PLAYER` to an emulator embed URL
+  template (for example a self-hosted Android emulator that accepts a package
+  or APK URL). The runner loads it in the session browser, blocks ads and hides
+  third-party branding.
+- **When no emulator embed is set**: Android apps and the Android Emulator open
+  the clean local session page. It shows the app name and package and a clear
+  status message. It never shows ads or third-party branding.
+- **OffiDocs desktop apps** depend on OffiDocs availability from the server.
+- **Play Store pages** are public web pages; if Google changes the markup,
+  search or details could need a parser update.
+- No Play Store, OffiDocs or emulator API keys are used by this project.
 - Cloud apps belong to their owners. Use this service only where it is
-  allowed, and follow the UptoPlay and ApkOnline terms of service.
-- Browsers behind strict NAT may need TURN (`UPTOPLAY_TURN_*`).
-- The sender WebSocket is only accepted for active sessions created by the
-  API, and only apps present in the feed can be launched.
+  allowed, and follow the terms of service of the sites it opens.
+- Browsers behind strict NAT, and hosts with UDP blocked, use the relay
+  fallback automatically. TURN (`UPTOPLAY_TURN_*`) is optional.
+- The sender WebSocket is only accepted for active sessions created by the API.

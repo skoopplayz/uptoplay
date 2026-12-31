@@ -1,12 +1,13 @@
 'use strict';
 
 // Runs one app session:
-//  - launches a headless Chromium ("sender browser") that loads /uptoplay/sender.html
+//  - launches a headless Chromium ("sender browser") that loads /polestar/sender.html
 //    (the WebRTC peer that streams a canvas to the viewer)
-//  - for UptoPlay feed apps, also opens the app page (and its Android player when
-//    reachable) in a second headless Chromium, then relays screenshots to the sender
-//    and forwards viewer input to that page
-//  - for demo apps, the sender page draws the app itself
+//  - for web desktop apps (OffiDocs), opens the app page in a second headless
+//    Chromium, blocks ads, hides third-party branding, relays its screen to the
+//    sender and forwards viewer input to that page
+//  - for Android apps, opens the clean local session page (or the
+//    POLESTAR_ANDROID_PLAYER embed when configured); no ad wrappers are loaded
 
 const { chromium } = require('playwright-core');
 
@@ -17,9 +18,70 @@ const VIEW_H = 540;
 const UA =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
 
-// Ads and trackers on the app page waste CPU and bandwidth.
+// Ads, trackers and ad banners on app pages waste CPU and bandwidth.
 const TRACKER_RE =
-  /^https?:\/\/([^/]+\.)?(googletagmanager\.com|google-analytics\.com|doubleclick\.net|googleadservices\.com|googlesyndication\.com|stpd\.cloud|facebook\.net|hotjar\.com|clarity\.ms)\//i;
+  /^https?:\/\/([^/]+\.)?(googletagmanager\.com|google-analytics\.com|doubleclick\.net|googleadservices\.com|googlesyndication\.com|googleadservices\.com|adservice\.google\.[a-z.]+|amazon-adsystem\.com|taboola\.com|outbrain\.com|stpd\.cloud|facebook\.net|hotjar\.com|clarity\.ms)\//i;
+const AD_URL_RE = /(pagead2\.googlesyndication\.com|\/pagead\/|getbnnr\.php|banner_[0-9]+x[0-9]+|\/ads?[/._-])/i;
+
+// Keeps third-party pages clean: hides ad slots and ad frames, and replaces any
+// third-party service branding with Polestar Play.
+const HIDE_CSS =
+  'ins.adsbygoogle,iframe[src*="doubleclick"],iframe[src*="googlesyndication"],iframe[src*="youtube"],iframe[src*="amazon-adsystem"],iframe[src*="pagead"],[id*="sticky-ad"],[id*="google_ads"],[class*="adsbygoogle"]{display:none!important}';
+const SANITIZER_JS = `(function () {
+  var CSS = '${HIDE_CSS}';
+  var observer = null;
+  var running = false;
+  function watch(active) {
+    if (!observer) return;
+    try { if (active) observer.observe(document.documentElement, { childList: true, subtree: true }); else observer.disconnect(); } catch (e) {}
+  }
+  function clean() {
+    if (running) return;
+    running = true;
+    watch(false);
+    try {
+      var body = document.body;
+      if (!body) return;
+      var title = String(document.title || '');
+      if (/uptoplay/i.test(title)) {
+        try { document.title = title.replace(/uptoplay/gi, 'Polestar Play'); } catch (e) {}
+      }
+      var walker = document.createTreeWalker(body, NodeFilter.SHOW_TEXT, null);
+      var node;
+      while ((node = walker.nextNode())) {
+        var value = node.nodeValue;
+        if (value && /uptoplay/i.test(value)) {
+          node.nodeValue = value.replace(/uptoplay(\.net)?/gi, 'Polestar Play');
+        }
+      }
+      var nodes = Array.prototype.slice.call(body.querySelectorAll('img,iframe'));
+      for (var i = 0; i < nodes.length; i++) {
+        var el = nodes[i];
+        var src = el.getAttribute('src') || '';
+        var alt = el.getAttribute('alt') || '';
+        if (el.tagName === 'IMG') {
+          if (/uptoplay/i.test(src + ' ' + alt)) el.style.setProperty('display', 'none', 'important');
+        } else if (/youtube\.com|youtube-nocookie\.com|doubleclick|googlesyndication|pagead|amazon-adsystem/i.test(src)) {
+          el.remove();
+        }
+      }
+    } finally {
+      running = false;
+      watch(true);
+    }
+  }
+  function boot() {
+    var style = document.createElement('style');
+    style.textContent = CSS;
+    (document.head || document.documentElement).appendChild(style);
+    observer = new MutationObserver(function () { clean(); });
+    watch(true);
+    clean();
+    setInterval(clean, 1500);
+  }
+  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', boot);
+  else boot();
+})();`;
 
 function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -62,7 +124,7 @@ async function prepare(session, { baseUrl, log }) {
     }
   });
   await senderPage.goto(
-    `${baseUrl}/uptoplay/sender.html?session=${encodeURIComponent(session.uuid)}`,
+    `${baseUrl}/polestar/sender.html?session=${encodeURIComponent(session.uuid)}`,
     { waitUntil: 'domcontentloaded', timeout: 30000 }
   );
   session.senderPage = senderPage;
@@ -72,7 +134,7 @@ async function prepare(session, { baseUrl, log }) {
     return;
   }
 
-  // App browser: loads the UptoPlay app feed page and the Android player.
+  // App browser: loads the web desktop app page or the Android player page.
   const appBrowser = await launchBrowser();
   session.appBrowser = appBrowser;
   const appContext = await appBrowser.newContext({
@@ -82,72 +144,58 @@ async function prepare(session, { baseUrl, log }) {
     locale: 'en-US',
     ignoreHTTPSErrors: true,
   });
-  await appContext.route('**/*', (route) =>
-    TRACKER_RE.test(route.request().url()) ? route.abort() : route.continue()
-  );
-  const appPage = await appContext.newPage();
-  appPage.on('dialog', (dialog) => dialog.dismiss().catch(() => {}));
-  session.appPage = appPage;
+  await appContext.route('**/*', (route) => {
+    const url = route.request().url();
+    return TRACKER_RE.test(url) || AD_URL_RE.test(url) ? route.abort() : route.continue();
+  });
+  await appContext.addInitScript({ content: SANITIZER_JS });
   session.appContext = appContext;
 
-  try {
-    await appPage.goto(session.app.page, { waitUntil: 'domcontentloaded', timeout: 45000 });
-  } catch {
-    throw new Error('The UptoPlay page for this app did not load. Try again or pick another app.');
-  }
-  await sleep(800);
-
-  // The UptoPlay page carries a hidden link to the ApkOnline Android player
-  // (/runapk/create-androidapk.html?...&titleapp=<package>). Click it and catch
-  // the new tab. If the player cannot load, keep the UptoPlay app page instead.
-  let playerPage = null;
-  try {
-    const popupPromise = appContext.waitForEvent('page', { timeout: 9000 }).catch(() => null);
-    const clicked = await appPage
-      .evaluate(() => {
-        const link =
-          document.querySelector('a[href*="apkonline.net/runapk"]') ||
-          document.querySelector('a[href*="runapk/create-android"]');
-        if (!link) return false;
-        link.setAttribute('target', '_blank');
-        link.click();
-        return true;
-      })
-      .catch(() => false);
-    if (clicked) playerPage = await popupPromise;
-  } catch {}
-
-  if (!playerPage && session.app.player) {
+  async function loadTarget(url) {
     const page = await appContext.newPage();
+    page.on('dialog', (dialog) => dialog.dismiss().catch(() => {}));
     try {
-      await page.goto(session.app.player, {
-        waitUntil: 'domcontentloaded',
-        timeout: 30000,
-        referer: session.app.page,
-      });
-      playerPage = page;
+      await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 45000 });
+      await page.addStyleTag({ content: HIDE_CSS }).catch(() => {});
+      await sleep(700);
+      return page;
     } catch {
       await page.close().catch(() => {});
+      return null;
     }
   }
 
-  if (playerPage) {
-    await playerPage.waitForLoadState('domcontentloaded', { timeout: 15000 }).catch(() => {});
-    const url = playerPage.url() || '';
-    if (/^chrome-error:/i.test(url) || !/apkonline\.net/i.test(url)) {
-      // Player is unreachable from this host. Fall back to the UptoPlay app page.
-      await playerPage.close().catch(() => {});
-      playerPage = null;
-    } else {
-      session.playerPage = playerPage;
-      playerPage.on('dialog', (dialog) => dialog.dismiss().catch(() => {}));
-    }
+  // Web desktop apps (OffiDocs Chromium and Firefox): load the page directly.
+  if (session.kind === 'web' && session.app.page) {
+    const page = await loadTarget(session.app.page);
+    if (!page) throw new Error('This desktop app page did not load. Try again in a moment.');
+    session.appPage = page;
+    session.activePage = page;
+    log(`app ready (web app): ${page.url().slice(0, 90)}`);
+    return;
   }
 
-  session.activePage = playerPage || appPage;
+  // Android apps and the blank emulator open in a clean player page: the local
+  // Polestar session page, or the POLESTAR_ANDROID_PLAYER embed when one is set.
+  const localUrl =
+    `${baseUrl}/polestar/android-player.html?pkg=${encodeURIComponent(session.app.package || '')}` +
+    `&name=${encodeURIComponent(session.app.name || '')}&kind=${encodeURIComponent(session.kind)}`;
+  const rawTarget = String(session.app.player || '');
+  let target = localUrl;
+  if (/^https?:\/\//i.test(rawTarget) && !AD_URL_RE.test(rawTarget)) target = rawTarget;
+
+  let page = await loadTarget(target);
+  if (!page && target !== localUrl) {
+    log('player embed did not load; using the local clean session page');
+    page = await loadTarget(localUrl);
+  }
+  if (!page) throw new Error('The Android session page did not load. Try again in a moment.');
+  session.appPage = page;
+  session.playerPage = target !== localUrl ? page : null;
+  session.activePage = page;
   log(
-    `app ready (${session.playerPage ? 'apkonline player' : 'uptoplay page'}): ` +
-      `${session.activePage.url().slice(0, 90)}`
+    `app ready (${session.playerPage ? 'android player embed' : 'clean android session'}): ` +
+      `${page.url().slice(0, 90)}`
   );
 }
 
