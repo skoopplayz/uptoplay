@@ -295,8 +295,9 @@ app.post(`${API}/startSession`, (req, res) => {
     session.max_session_seconds * 1000
   );
 
-  const proto = req.headers['x-forwarded-proto'] || req.protocol;
-  const signalingWs = `${proto === 'https' ? 'wss' : 'ws'}://${req.headers.host}${API}/rtc/${uuid}`;
+  const proto = String(req.headers['x-forwarded-proto'] || req.protocol).split(',')[0].trim();
+  const host = String(req.headers['x-forwarded-host'] || req.headers.host).split(',')[0].trim();
+  const signalingWs = `${proto === 'https' ? 'wss' : 'ws'}://${host}${API}/rtc/${uuid}`;
 
   // The sender page gets its config before any offer arrives.
   session.sender_config = {
