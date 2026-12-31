@@ -1,7 +1,8 @@
 'use strict';
 
-// UptoPlay Cloud: a cloud app launcher for UptoPlay feeds.
-// Node.js server: feed API, session manager, WebRTC signaling relay.
+// Polestar Play: cloud app launcher.
+// Node.js server: catalog API (Play Store search/details, feed, pinned apps),
+// session manager and WebSocket signaling relay.
 
 const express = require('express');
 const crypto = require('crypto');
@@ -10,26 +11,19 @@ const path = require('path');
 const { WebSocketServer, WebSocket } = require('ws');
 const feeds = require('./feeds');
 const runner = require('./runner');
+const play = require('./play');
 
 const PORT = Number(process.env.UPTOPLAY_PORT || process.env.PORT || 3000);
 const HOST = process.env.UPTOPLAY_HOST || '0.0.0.0';
 const PUBLIC_DIR = path.join(__dirname, 'public');
-const PUBLIC_PREFIX = '/uptoplay';
-const API = '/uptoplay/v1';
+const PUBLIC_PREFIX = '/polestar';
+const API = '/polestar/v1';
 
-const MAX_SESSION_SECONDS = Number(process.env.UPTOPLAY_MAX_SESSION_SECONDS || 20 * 60);
+// 0 means no time limit (the default). Set UPTOPLAY_MAX_SESSION_SECONDS to cap a session.
+const MAX_SESSION_SECONDS = Math.max(0, Number(process.env.UPTOPLAY_MAX_SESSION_SECONDS || 0) || 0);
 const MAX_CONCURRENT_SESSIONS = Number(process.env.UPTOPLAY_MAX_SESSIONS || 3);
 const PING_TIMEOUT_MS = 120000;
-
-const QUALITY_GRADES = { 6: 'Speed', 7: 'Standard', 8: 'High', 9: 'Very-High', 10: 'Top' };
-const DEFAULT_QUALITY = Number(process.env.UPTOPLAY_QUALITY || 7);
 const DEBUG = process.env.UPTOPLAY_DEBUG === '1';
-
-function normalizeQuality(value) {
-  const grade = Number(value);
-  if (Number.isInteger(grade) && QUALITY_GRADES[grade]) return grade;
-  return QUALITY_GRADES[DEFAULT_QUALITY] ? DEFAULT_QUALITY : 7;
-}
 
 function iceServers() {
   const servers = [{ urls: ['stun:stun.l.google.com:19302', 'stun:stun1.l.google.com:19302'] }];
@@ -50,7 +44,7 @@ function iceServers() {
 const sessions = new Map();
 
 function log(message) {
-  console.log(`[uptoplay] ${new Date().toISOString()} ${message}`);
+  console.log(`[polestar] ${new Date().toISOString()} ${message}`);
 }
 
 function friendlyError(error) {
@@ -59,9 +53,26 @@ function friendlyError(error) {
     return 'The cloud runner browser could not start. On a VPS, run "npx playwright-core install --with-deps chromium".';
   }
   if (/ERR_NAME_NOT_RESOLVED|net::ERR/i.test(message)) {
-    return 'UptoPlay is not reachable from the server right now. Try again in a moment.';
+    return 'The app service is not reachable from the server right now. Try again in a moment.';
   }
   return message;
+}
+
+// ---------- App lookup (all sources) ----------
+
+async function getAppAny(id) {
+  if (!id || typeof id !== 'string') return null;
+  const found = await play.resolveApp(id);
+  if (found) return found;
+  const feedApp = await feeds.getApp(id);
+  if (!feedApp || feedApp.kind !== 'app') return null;
+  // Feed apps run through the cloud Android player by package name.
+  return {
+    ...feedApp,
+    page: '',
+    player: feedApp.package ? play.playerUrl(feedApp.package) : feedApp.player || '',
+    source: 'catalog',
+  };
 }
 
 // ---------- WebSocket delivery helpers ----------
@@ -150,6 +161,8 @@ app.use((req, res, next) => {
 app.use(PUBLIC_PREFIX, express.static(PUBLIC_DIR, { index: false, maxAge: 0 }));
 
 app.get('/', (req, res) => res.redirect(`${PUBLIC_PREFIX}/launcher.html`));
+app.get('/uptoplay', (req, res) => res.redirect(`${PUBLIC_PREFIX}/launcher.html`));
+app.get('/uptoplay/launcher.html', (req, res) => res.redirect(`${PUBLIC_PREFIX}/launcher.html`));
 app.get(PUBLIC_PREFIX, (req, res) => res.redirect(`${PUBLIC_PREFIX}/launcher.html`));
 app.get(`${PUBLIC_PREFIX}/`, (req, res) => res.redirect(`${PUBLIC_PREFIX}/launcher.html`));
 
@@ -164,8 +177,73 @@ app.get(`${API}/health`, (req, res) => {
 
 app.get(`${API}/feeds`, async (req, res) => {
   try {
-    const feed = await feeds.getFeed(req.query.refresh === '1' || req.query.refresh === 'true');
-    res.json(feed);
+    await play.warmPinned().catch(() => {});
+    const pinned = play.pinnedApps();
+    let feedApps = [];
+    let updatedAt = 0;
+    let warning = '';
+    try {
+      const feed = await feeds.getFeed(req.query.refresh === '1' || req.query.refresh === 'true');
+      const pinnedPkgs = new Set(play.PINNED.filter((p) => p.package).map((p) => p.package));
+      feedApps = (feed.apps || [])
+        .filter((a) => a.kind === 'app' && !pinnedPkgs.has(a.package))
+        .map((a) => play.publicApp({ ...a, id: a.package, categories: ['Apps', 'Games'] }));
+      updatedAt = feed.updated_at || 0;
+      warning = feed.warning || '';
+    } catch (error) {
+      warning = friendlyError(error);
+    }
+    const apps = [...pinned, ...feedApps];
+    const counts = new Map();
+    for (const a of apps) for (const c of a.categories || []) counts.set(c, (counts.get(c) || 0) + 1);
+    const order = ['Pinned', 'Social', 'Desktop', 'Games', 'Tools'];
+    const categories = [{ id: 'all', name: 'All apps', count: apps.length }];
+    for (const name of order) {
+      if (counts.has(name)) categories.push({ id: name.toLowerCase(), name, count: counts.get(name) });
+    }
+    // Feed apps may carry many game genres; keep them as simple "Games".
+    res.json({ updated_at: updatedAt, count: apps.length, categories, apps, warning });
+  } catch (error) {
+    res.status(502).json({ error: friendlyError(error) });
+  }
+});
+
+app.get(`${API}/search`, async (req, res) => {
+  try {
+    const q = String(req.query.q || '').trim();
+    if (!q) return res.json({ query: '', apps: [] });
+    const apps = await play.searchApps(q);
+    res.json({ query: q, apps: apps.map((a) => play.publicApp(a)) });
+  } catch (error) {
+    res.status(502).json({ error: 'Play Store search failed: ' + friendlyError(error) });
+  }
+});
+
+app.get(`${API}/details`, async (req, res) => {
+  try {
+    const id = String(req.query.id || '');
+    const appEntry = await getAppAny(id);
+    if (!appEntry) return res.status(404).json({ error: 'App not found.' });
+    const out = play.publicApp(appEntry);
+    // Enrich with Play Store details (developer, screenshots, rating, downloads).
+    if (appEntry.package && appEntry.kind !== 'android') {
+      try {
+        const d = await play.fetchDetails(appEntry.package);
+        if (d) {
+          out.rating = d.rating || out.rating || 0;
+          out.ratingCount = d.ratingCount || '';
+          out.downloads = d.downloads || '';
+          out.updated = d.updated || '';
+          out.version = d.version || '';
+          out.developer = d.developer || out.developer || '';
+          out.description = d.description || out.description || '';
+          out.screenshots = d.screenshots || [];
+          out.icon = out.icon || d.icon;
+          out.playId = d.id;
+        }
+      } catch {}
+    }
+    res.json({ app: out });
   } catch (error) {
     res.status(502).json({ error: friendlyError(error) });
   }
@@ -173,9 +251,9 @@ app.get(`${API}/feeds`, async (req, res) => {
 
 app.get(`${API}/app`, async (req, res) => {
   try {
-    const entry = await feeds.getApp(String(req.query.id || ''));
-    if (!entry) return res.status(404).json({ error: 'App not found in the UptoPlay feed.' });
-    res.json(entry);
+    const entry = await getAppAny(String(req.query.id || ''));
+    if (!entry) return res.status(404).json({ error: 'App not found.' });
+    res.json(play.publicApp(entry));
   } catch (error) {
     res.status(502).json({ error: friendlyError(error) });
   }
@@ -183,7 +261,7 @@ app.get(`${API}/app`, async (req, res) => {
 
 // Creates a runner for the app. Streams NDJSON progress lines, like Kyro Cloud.
 app.post(`${API}/createSession`, async (req, res) => {
-  const { app_id, quality } = req.body || {};
+  const { app_id } = req.body || {};
   if (!app_id || typeof app_id !== 'string') {
     return res.status(400).json({ error: 'Pick an app first.' });
   }
@@ -193,11 +271,11 @@ app.post(`${API}/createSession`, async (req, res) => {
 
   let appEntry = null;
   try {
-    appEntry = await feeds.getApp(app_id);
+    appEntry = await getAppAny(app_id);
   } catch {}
-  if (!appEntry) return res.status(404).json({ error: 'That app is not in the UptoPlay feed.' });
-  if (appEntry.kind === 'app' && !appEntry.player && !appEntry.page) {
-    return res.status(400).json({ error: 'This feed entry has no runnable app page.' });
+  if (!appEntry) return res.status(404).json({ error: 'That app is not in the catalog.' });
+  if (!appEntry.player && !appEntry.page) {
+    return res.status(400).json({ error: 'This app has no runnable page.' });
   }
 
   res.setHeader('Content-Type', 'application/x-ndjson');
@@ -206,15 +284,11 @@ app.post(`${API}/createSession`, async (req, res) => {
   req.setTimeout(0);
 
   const uuid = crypto.randomUUID();
-  const wanted = normalizeQuality(quality);
   const session = {
     uuid,
     app: appEntry,
-    kind: appEntry.kind === 'demo' ? 'demo' : 'app',
-    demo: appEntry.demo || '',
+    kind: appEntry.kind === 'web' ? 'web' : appEntry.kind === 'android' ? 'android' : 'app',
     title: appEntry.name,
-    quality: wanted,
-    requested_quality: wanted,
     state: 'creating',
     created_at: Date.now(),
     max_session_seconds: MAX_SESSION_SECONDS,
@@ -276,7 +350,7 @@ app.post(`${API}/createSession`, async (req, res) => {
   }
 });
 
-// Opens the WebRTC stream for a prepared session.
+// Opens the stream for a prepared session.
 app.post(`${API}/startSession`, (req, res) => {
   const { uuid } = req.body || {};
   if (!uuid) return res.status(400).json({ error: 'Missing session id.' });
@@ -288,12 +362,14 @@ app.post(`${API}/startSession`, (req, res) => {
 
   session.state = 'active';
   session.started_at = Date.now();
-  session.ends_at = session.started_at + session.max_session_seconds * 1000;
+  session.ends_at = session.max_session_seconds > 0 ? session.started_at + session.max_session_seconds * 1000 : 0;
   resetPingTimeout(uuid);
-  session.session_timeout = setTimeout(
-    () => killSession(uuid, 'max_session_length', 'Your session time limit was reached.'),
-    session.max_session_seconds * 1000
-  );
+  if (session.max_session_seconds > 0) {
+    session.session_timeout = setTimeout(
+      () => killSession(uuid, 'max_session_length', 'Your session time limit was reached.'),
+      session.max_session_seconds * 1000
+    );
+  }
 
   const proto = String(req.headers['x-forwarded-proto'] || req.protocol).split(',')[0].trim();
   const host = String(req.headers['x-forwarded-host'] || req.headers.host).split(',')[0].trim();
@@ -303,9 +379,7 @@ app.post(`${API}/startSession`, (req, res) => {
   session.sender_config = {
     type: 'config',
     kind: session.kind,
-    demo: session.demo,
     app: { id: session.app.id, name: session.app.name },
-    quality: session.quality,
     width: runner.VIEW_W,
     height: runner.VIEW_H,
     ice_servers: iceServers(),
@@ -319,29 +393,12 @@ app.post(`${API}/startSession`, (req, res) => {
     failSession(session, 'stream_error', 'The app screen could not start streaming. Try again.');
   });
 
-  log(`startSession ${session.app.id} -> ${uuid.slice(0, 8)} (${session.max_session_seconds}s, quality=${session.quality})`);
+  log(`startSession ${session.app.id} -> ${uuid.slice(0, 8)} (${session.max_session_seconds}s)`);
   res.json({
     ice_servers: iceServers(),
     signaling_ws: signalingWs,
     max_seconds: session.max_session_seconds,
-    quality: session.quality,
-    requested_quality: session.requested_quality,
-    quality_label: QUALITY_GRADES[session.quality] || '',
   });
-});
-
-app.post(`${API}/setQuality`, (req, res) => {
-  const { uuid, quality } = req.body || {};
-  const grade = Number(quality);
-  if (!QUALITY_GRADES[grade]) {
-    return res.status(400).json({ error: 'Pick a stream quality from Speed to Top.' });
-  }
-  const session = sessions.get(uuid);
-  if (!session) return res.status(404).json({ error: 'Session not found or expired.' });
-  if (session.state !== 'active') return res.status(409).json({ error: 'The stream is not ready yet.' });
-  session.quality = grade;
-  session.sendSender({ type: 'set_quality', quality: grade });
-  res.json({ ok: true, quality: grade, label: QUALITY_GRADES[grade] });
 });
 
 app.post(`${API}/pingSession`, (req, res) => {
@@ -369,26 +426,52 @@ app.post(`${API}/quitSession`, (req, res) => {
 const server = http.createServer(app);
 server.listen(PORT, HOST, () => log(`listening on ${HOST}:${PORT} (launcher: ${PUBLIC_PREFIX}/launcher.html)`));
 
-const wss = new WebSocketServer({ noServer: true, maxPayload: 1024 * 1024 });
+const wss = new WebSocketServer({ noServer: true, maxPayload: 4 * 1024 * 1024 });
 
 function relayTo(session, fromRole, payload) {
   const targetRole = fromRole === 'viewer' ? 'sender' : 'viewer';
   deliver(session, targetRole, payload);
 }
 
+// Relay mode: frames go from the sender canvas to the viewer over this WebSocket.
+// It is used when a direct WebRTC connection cannot be made.
+function enableRelay(session) {
+  const fresh = session.mode !== 'relay';
+  session.mode = 'relay';
+  if (fresh) log(`${session.uuid.slice(0, 8)} relay mode on`);
+  session.sendViewer({ type: 'relay_on' });
+  session.sendSender({ type: 'relay_on' });
+}
+
 function routeMessage(session, role, msg) {
   const type = msg && msg.type;
-  if (DEBUG && type && type !== 'rtc_candidate' && type !== 'input' && type !== 'app_frame') {
+  if (DEBUG && type && type !== 'rtc_candidate' && type !== 'relay_frame' && type !== 'app_frame') {
     log(`${session.uuid.slice(0, 8)} ${role} -> ${type}`);
   }
   if (type === 'rtc_offer' || type === 'rtc_answer' || type === 'rtc_candidate') {
     relayTo(session, role, msg);
     return;
   }
-  if (role === 'sender') {
-    if (type === 'input') {
+  if (type === 'relay_request') {
+    enableRelay(session);
+    return;
+  }
+  if (type === 'relay_frame') {
+    if (role === 'sender') relayTo(session, 'sender', msg);
+    return;
+  }
+  if (type === 'input') {
+    // Viewer input in relay mode goes straight to the runner (apps) or to the sender (demos).
+    if (role === 'viewer') {
+      if (session.kind === 'demo') deliver(session, 'sender', { type: 'relay_input', ev: msg.ev });
+      else runner.handleInput(session, msg.ev);
+    } else {
       runner.handleInput(session, msg.ev);
-    } else if (type === 'stream_error') {
+    }
+    return;
+  }
+  if (role === 'sender') {
+    if (type === 'stream_error') {
       failSession(session, 'sender_error', msg.message || 'The stream stopped. Try again.');
     } else if (type === 'sender_ready') {
       log(`sender connected on ${session.uuid.slice(0, 8)}`);
@@ -403,13 +486,11 @@ server.on('upgrade', (req, socket, head) => {
   } catch {
     return socket.destroy();
   }
-  const match = url.pathname.match(/^\/uptoplay\/v1\/rtc\/([0-9a-f-]{36})$/i);
+  const match = url.pathname.match(/^\/polestar\/v1\/rtc\/([0-9a-f-]{36})$/i);
   if (!match) return socket.destroy();
 
   const session = sessions.get(match[1]);
   const role = url.searchParams.get('role') === 'sender' ? 'sender' : 'viewer';
-  // The sender page connects while the session is still being prepared
-  // ('creating'), stays connected in 'ready', and streams in 'active'.
   const allowed =
     session &&
     (role === 'sender'
