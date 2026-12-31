@@ -1,0 +1,19 @@
+{
+  "name": "uptoplay-cloud",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Kýro-style cloud app launcher for UptoPlay feeds with WebRTC streaming",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js",
+    "feeds": "node -e \"require('./feeds').getFeed(true).then(f=>console.log(f.apps.length+' apps')).catch(e=>{console.error(e.message);process.exit(1)})\""
+  },
+  "dependencies": {
+    "express": "^4.21.2",
+    "playwright-core": "1.49.0",
+    "ws": "^8.18.0"
+  },
+  "engines": {
+    "node": ">=18"
+  }
+}
